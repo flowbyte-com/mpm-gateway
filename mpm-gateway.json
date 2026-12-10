@@ -1,0 +1,24 @@
+{
+  "backend": {
+    "binary": "/home/v/.mpm/current/bin/mpm-mcp",
+    "sha256": "9f16bfc9b6fb9c2a873f7ee652494a7bec8c8eb4b4b7b58dc8ee17da1216cc08",
+    "workspace": "/home/v/projects/mpm-gateway/pilot-workspace",
+    "db_path": "/home/v/projects/mpm-gateway/pilot-workspace/src/db/mpm.db",
+    "session_id": "gw-pilot-001"
+  },
+  "transports": {
+    "stdio": { "enabled": true },
+    "http": { "enabled": true, "listen": "127.0.0.1:0", "bearer_token_env": "MPM_GATEWAY_BEARER" }
+  },
+  "limits": {
+    "max_query_chars": 300,
+    "default_limit": 10,
+    "max_limit": 25,
+    "max_request_bytes": 8192,
+    "max_response_bytes": 32768,
+    "backend_timeout_ms": 30000,
+    "max_concurrency": 8
+  },
+  "audit": { "path": "/home/v/projects/mpm-gateway/audit/gateway.log" },
+  "isolation": { "backend": "bubblewrap" }
+}

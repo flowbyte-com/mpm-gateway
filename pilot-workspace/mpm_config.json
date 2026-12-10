@@ -1,0 +1,6 @@
+{
+  "synthesis_enabled": false,
+  "components": {
+    "embedding": "disabled"
+  }
+}

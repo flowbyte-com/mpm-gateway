@@ -1,0 +1,15 @@
+# Build artifacts and local state — never committed.
+mpm-gateway
+/build/
+/audit/
+/pilot-workspace/src/
+/pilot-workspace/blobs/
+/pilot-workspace/mode/
+/pilot-workspace/persona/
+/pilot-workspace/home/
+/pilot-workspace/.fixtures.env
+/pilot-workspace/*.lock
+/pilot-workspace/*.shm
+/pilot-workspace/*.wal
+*.log
+*.test
