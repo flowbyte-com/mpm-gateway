@@ -10,6 +10,9 @@ Streamable HTTP. No Cloudflare or OpenAI assumptions in the core.
 Status: RCN-002 working implementation, locally verified. Not deployed,
 not published, no tunnel activated.
 
+CLI: `mpm-gateway --help`, `--version` (alias: `version`), `doctor`,
+`tools`, `serve`.
+
 ## Quickstart (local only, no root)
 
 ```bash
@@ -59,6 +62,13 @@ refused. See TOOL-CONTRACT.md and SECURITY.md.
 - `scripts/seed-pilot.sh` — reseeds the pilot inside a bubblewrap sandbox.
 - `mpm-gateway.json` — the pilot config (absolute paths, loopback only).
 - `build/release/mpm-gateway` + `.sha256` — the retained exact-build binary.
+
+## Retrieval canaries
+
+Run `./scripts/seed-canaries.sh` after `seed-pilot.sh` for three distinguishable
+markers (`GW-CANARY-*`). They are retrieval-only fixtures: a query for a
+marker must find exactly that canary; a broad pilot query must not surface
+it unless matching. No production data is involved.
 
 ## Gates (run before any change)
 

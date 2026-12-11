@@ -1,5 +1,5 @@
 # Build artifacts and local state — never committed.
-mpm-gateway
+/mpm-gateway
 /build/
 /audit/
 /pilot-workspace/src/
