@@ -1,3 +1,20 @@
+# Build artifacts and local state — never committed.
+/mpm-gateway
+/build/
+/audit/
+/pilot-workspace/src/
+/pilot-workspace/blobs/
+/pilot-workspace/mode/
+/pilot-workspace/persona/
+/pilot-workspace/home/
+/pilot-workspace/.fixtures.env
+/pilot-workspace/*.lock
+/pilot-workspace/*.shm
+/pilot-workspace/*.wal
+*.log
+*.test
+
+# GitHub Go template (remote, preserved)
 # If you prefer the allow list template instead of the deny list, see community template:
 # https://github.com/github/gitignore/blob/main/community/Golang/Go.AllowList.gitignore
 #
@@ -32,3 +49,5 @@ go.work.sum
 # Editor/IDE
 # .idea/
 # .vscode/
+
+/pilot-workspace/.mpm-gateway-seal/
