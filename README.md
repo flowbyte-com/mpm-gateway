@@ -1,3 +1,5 @@
+![mpm-gateway](docs/MPMGATEWAY.jpg)
+
 # mpm-gateway
 
 A small standalone Go binary that exposes **five read operations** over a
