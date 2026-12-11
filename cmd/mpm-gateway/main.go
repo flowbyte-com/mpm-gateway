@@ -232,7 +232,23 @@ func cmdServe(fs *flag.FlagSet) {
 		os.Exit(1)
 	}
 	cfg := loadConfig(fs)
-	if fail := runDoctorChecks(cfg); fail {
+	outer := os.Getenv("MPM_GATEWAY_OUTER_BOUNDARY") == "1"
+	if outer {
+		// Trusted launcher already verified the sealed gateway and backend
+		// bytes and established the single OS boundary. Never re-enter a
+		// nested namespace or accept a mutable backend pathname here.
+		if os.Getenv("MPM_GATEWAY_BACKEND") == "" {
+			fmt.Fprintln(os.Stderr, "serve refused: outer boundary marker requires launcher-supplied sealed backend")
+			os.Exit(1)
+		}
+		if cfg.Transports.HTTP.Enabled {
+			fmt.Fprintln(os.Stderr, "serve refused: HTTP transport deferred to RCN-003")
+			os.Exit(1)
+		}
+		// The launcher already verified the backend against the manifest
+		// before sealing it; the configured host path is intentionally not
+		// visible inside this boundary and is not re-digested here.
+	} else if fail := runDoctorChecks(cfg); fail {
 		fmt.Fprintln(os.Stderr, "serve refused: doctor checks failed (see above)")
 		os.Exit(1)
 	}

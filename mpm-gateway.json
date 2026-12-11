@@ -12,7 +12,7 @@
       "enabled": true
     },
     "http": {
-      "enabled": true,
+      "enabled": false,
       "listen": "127.0.0.1:0",
       "bearer_token_env": "MPM_GATEWAY_BEARER"
     }

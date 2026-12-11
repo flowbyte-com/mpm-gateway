@@ -44,17 +44,33 @@ type Backend struct {
 // session. It does not spawn the child until the first call (lazy start
 // keeps doctor fast and avoids idle children).
 func New(cfg *config.Config) (*Backend, error) {
-	if err := sandbox.Preflight(cfg); err != nil {
-		return nil, err
+	// Under the single outer boundary there is no nested isolator: both
+	// processes are already confined by the launcher's bwrap namespace.
+	if os.Getenv("MPM_GATEWAY_OUTER_BOUNDARY") != "1" {
+		if err := sandbox.Preflight(cfg); err != nil {
+			return nil, err
+		}
 	}
-	// Seal the exact approved bytes once, inside the pilot boundary. All
-	// spawns execute only this staged copy, never a mutable installed path.
-	exec, err := sealed.Stage(cfg.Backend.Binary, cfg.Backend.SHA256, cfg.Backend.Workspace)
-	if err != nil {
-		return nil, fmt.Errorf("backend: seal executable: %w", err)
+	// Under the trusted outer boundary the launcher already supplied the
+	// sealed executable as /backend (copied from a locked memfd). Otherwise
+	// stage it locally; never execute a mutable installed path.
+	execPath := os.Getenv("MPM_GATEWAY_BACKEND")
+	if execPath != "" {
+		if _, err := sealed.Verify(execPath, cfg.Backend.SHA256); err != nil {
+			return nil, fmt.Errorf("backend: outer-boundary executable: %w", err)
+		}
+	} else {
+		staged, err := sealed.Stage(cfg.Backend.Binary, cfg.Backend.SHA256, cfg.Backend.Workspace)
+		if err != nil {
+			return nil, fmt.Errorf("backend: seal executable: %w", err)
+		}
+		execPath = staged.Path
 	}
-	if err := sandbox.AssertProdInvisible(cfg); err != nil {
-		return nil, fmt.Errorf("backend: %w", err)
+	exec := &sealed.Executable{Path: execPath, SHA256: cfg.Backend.SHA256}
+	if os.Getenv("MPM_GATEWAY_OUTER_BOUNDARY") != "1" {
+		if err := sandbox.AssertProdInvisible(cfg); err != nil {
+			return nil, fmt.Errorf("backend: %w", err)
+		}
 	}
 	return &Backend{
 		cfg:     cfg,
@@ -145,18 +161,34 @@ func (b *Backend) session(ctx context.Context) (*client.Client, uint64, error) {
 		b.broken = false
 		b.gen++
 	}
-	// Re-verify the staged bytes immediately before every spawn/respawn.
+	// Re-verify the sealed bytes immediately before every spawn/respawn.
 	if _, err := sealed.Verify(b.exec.Path, b.cfg.Backend.SHA256); err != nil {
 		b.broken = true
 		return nil, 0, fmt.Errorf("backend: exec identity: %w", err)
 	}
 	env := sandbox.ChildEnv(b.cfg, "/workspace/home")
-	argv, err := sandbox.ArgvForExecutable(b.cfg, env, b.exec.Path)
-	if err != nil {
-		return nil, 0, err
+	var argv []string
+	if os.Getenv("MPM_GATEWAY_BACKEND") != "" {
+		// Single outer boundary: launch the sealed backend directly with a
+		// scrubbed environment; no nested user namespaces are needed.
+		argv = []string{b.exec.Path}
+	} else {
+		var err error
+		argv, err = sandbox.ArgvForExecutable(b.cfg, env, b.exec.Path)
+		if err != nil {
+			return nil, 0, err
+		}
 	}
-	// argv[0] is bwrap; the rest are its arguments.
-	c, err := client.NewStdioMCPClient(argv[0], []string{}, argv[1:]...)
+	if os.Getenv("MPM_GATEWAY_OUTER_BOUNDARY") == "1" {
+		env["MPM_WORKSPACE"] = "/pilot"
+		env["MPM_REQUIRED_DB_PATH"] = "/pilot/src/db/mpm.db"
+		env["HOME"] = "/pilot"
+	}
+	var envList []string
+	for _, k := range []string{"MPM_WORKSPACE", "MPM_REQUIRED_DB_PATH", "MPM_EXPOSE_ALL_TOOLS", "MPM_SESSION_ID", "MPM_PROVENANCE_FRAMEWORK", "HOME", "TMPDIR"} {
+		envList = append(envList, k+"="+env[k])
+	}
+	c, err := client.NewStdioMCPClient(argv[0], envList, argv[1:]...)
 	if err != nil {
 		return nil, 0, fmt.Errorf("backend: spawn: %w", err)
 	}

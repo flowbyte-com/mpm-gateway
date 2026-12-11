@@ -116,10 +116,11 @@ func TestHTTPValidation(t *testing.T) {
 	if err := mk("127.0.0.1:8080", "", true).Validate(); err == nil {
 		t.Error("http without bearer env: expected refusal")
 	}
-	if err := mk("127.0.0.1:8080", "TOK", true).Validate(); err != nil {
-		t.Errorf("loopback+bearer should pass: %v", err)
+	// RCN-002R2: HTTP is deferred; even a loopback+bearer config is refused.
+	if err := mk("127.0.0.1:8080", "TOK", true).Validate(); err == nil {
+		t.Error("HTTP transport must be refused in the stdio-only pilot")
 	}
-	if err := mk("[::1]:8080", "TOK", true).Validate(); err != nil {
-		t.Errorf("::1 loopback should pass: %v", err)
+	if err := mk("[::1]:8080", "TOK", true).Validate(); err == nil {
+		t.Error("HTTP transport must be refused in the stdio-only pilot")
 	}
 }

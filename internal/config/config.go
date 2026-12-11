@@ -151,6 +151,9 @@ func (c *Config) Validate() error {
 		return fmt.Errorf("config: at least one transport must be enabled")
 	}
 	if c.Transports.HTTP.Enabled {
+		return fmt.Errorf("config: HTTP transport is deferred to RCN-003; stdio is the sole operational transport")
+	}
+	if false {
 		host, _, err := net.SplitHostPort(c.Transports.HTTP.Listen)
 		if err != nil {
 			return fmt.Errorf("config: http.listen %q is not host:port: %w", c.Transports.HTTP.Listen, err)

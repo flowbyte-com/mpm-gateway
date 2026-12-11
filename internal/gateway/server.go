@@ -25,6 +25,7 @@ import (
 	"github.com/flowbyte-com/mpm-gateway/internal/backend"
 	"github.com/flowbyte-com/mpm-gateway/internal/config"
 	"github.com/flowbyte-com/mpm-gateway/internal/policy"
+	"github.com/flowbyte-com/mpm-gateway/internal/stdiofilter"
 )
 
 // strictSchema builds a locked-down input schema: exact properties,
@@ -214,7 +215,11 @@ func (s *Server) record(transport, req, op, tool, action, category string, ok bo
 
 // ServeStdio runs the loopback-process transport (local trust).
 func (s *Server) ServeStdio(ctx context.Context) error {
-	return server.ServeStdio(s.mcp)
+	// Bounded, strict framing before any MCP JSON decoding. Diagnostics and
+	// protocol errors go to stdout only as valid JSON-RPC; startup logs on stderr.
+	filtered := stdiofilter.Filter(os.Stdin, os.Stdout, s.cfg.Limits.MaxRequestBytes)
+	ss := server.NewStdioServer(s.mcp)
+	return ss.Listen(ctx, filtered, os.Stdout)
 }
 
 // HTTPHandler returns the Streamable-HTTP handler at /mcp behind bearer
