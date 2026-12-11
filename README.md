@@ -21,6 +21,9 @@ cd ~/projects/mpm-gateway
 # 1. (Re)build the disposable pilot workspace (synthetic fixtures only).
 ./scripts/seed-pilot.sh
 
+# 1b. On any other checkout (or CI), repoint the pilot config first:
+python3 scripts/pin-pilot-paths.py
+
 # 2. Verify everything before serving.
 ./build/release/mpm-gateway version --config ./mpm-gateway.json
 ./build/release/mpm-gateway tools   --config ./mpm-gateway.json

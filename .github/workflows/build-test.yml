@@ -25,6 +25,8 @@ jobs:
         run: go vet ./...
       - name: Build
         run: go build ./...
+      - name: Pin pilot config to checkout
+        run: python3 scripts/pin-pilot-paths.py
       - name: Seed synthetic pilot workspace
         run: |
           ./scripts/seed-pilot.sh
