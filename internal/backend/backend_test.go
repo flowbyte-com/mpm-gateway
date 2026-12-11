@@ -197,7 +197,7 @@ func TestBackendFalseBinaryFailsClosed(t *testing.T) {
 	if testing.Short() {
 		t.Skip("integration: needs sandbox")
 	}
-	falseBin := "/usr/bin/false"
+	falseBin, _ := filepath.EvalSymlinks("/usr/bin/false")
 	sum, err := Digest(falseBin)
 	if err != nil {
 		t.Skip("no /usr/bin/false here")

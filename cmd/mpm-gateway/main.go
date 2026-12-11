@@ -14,6 +14,7 @@ import (
 	"context"
 	"flag"
 	"fmt"
+	"io"
 	"net/http"
 	"os"
 	"os/signal"
@@ -299,25 +300,27 @@ func cmdServe(fs *flag.FlagSet) {
 
 // runDoctorChecks repeats the fail-closed subset inline for serve.
 func runDoctorChecks(cfg *config.Config) bool {
+	// serve uses this routine too: stdout is reserved for MCP framing.
+	out := io.Writer(os.Stderr)
 	fail := false
 	sum, err := backend.Digest(cfg.Backend.Binary)
 	if err != nil || sum != cfg.Backend.SHA256 {
-		fmt.Printf("CHECK backend.binary FAIL digest mismatch or unreadable\n")
+		fmt.Fprintln(out, "CHECK backend.binary FAIL digest mismatch or unreadable")
 		fail = true
 	} else {
-		fmt.Println("CHECK backend.binary PASS")
+		fmt.Fprintln(out, "CHECK backend.binary PASS")
 	}
 	if err := sandbox.Preflight(cfg); err != nil {
-		fmt.Printf("CHECK isolation.bubblewrap FAIL %v\n", err)
+		fmt.Fprintf(out, "CHECK isolation.bubblewrap FAIL %v\n", err)
 		fail = true
 	} else {
-		fmt.Println("CHECK isolation.bubblewrap PASS")
+		fmt.Fprintln(out, "CHECK isolation.bubblewrap PASS")
 	}
 	if err := sandbox.AssertProdInvisible(cfg); err != nil {
-		fmt.Printf("CHECK isolation.prod-invisible FAIL %v\n", err)
+		fmt.Fprintf(out, "CHECK isolation.prod-invisible FAIL %v\n", err)
 		fail = true
 	} else {
-		fmt.Println("CHECK isolation.prod-invisible PASS")
+		fmt.Fprintln(out, "CHECK isolation.prod-invisible PASS")
 	}
 	return fail
 }

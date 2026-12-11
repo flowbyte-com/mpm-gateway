@@ -14,6 +14,7 @@ func base(t *testing.T) Config {
 			Binary: "/bin/true", SHA256: "x",
 			Workspace: "/tmp/gw-pilot", DBPath: "/tmp/gw-pilot/db",
 			SessionID: "s1",
+			PilotRoot: "/tmp/gw-pilot",
 		},
 		Transports: Transports{Stdio: Stdio{Enabled: true}},
 		Limits: Limits{
@@ -21,7 +22,7 @@ func base(t *testing.T) Config {
 			MaxRequestBytes: 8192, MaxResponseBytes: 32768,
 			BackendTimeoutMs: 30000, MaxConcurrency: 8,
 		},
-		Audit:     Audit{Path: "/tmp/gw-audit.log"},
+		Audit:     Audit{Path: "/tmp/gw-pilot/audit/gateway.log"},
 		Isolation: Isolation{Backend: "bubblewrap"},
 	}
 }
@@ -42,7 +43,13 @@ func write(t *testing.T, c Config) string {
 }
 
 func TestValidConfigLoads(t *testing.T) {
-	if _, err := Load(write(t, base(t))); err != nil {
+	root := t.TempDir()
+	c := base(t)
+	c.Backend.Workspace = root
+	c.Backend.PilotRoot = root
+	c.Backend.DBPath = filepath.Join(root, "src", "db", "mpm.db")
+	c.Audit.Path = filepath.Join(root, "audit", "gateway.log")
+	if _, err := Load(write(t, c)); err != nil {
 		t.Fatalf("valid config refused: %v", err)
 	}
 }
@@ -90,8 +97,13 @@ func TestRefusals(t *testing.T) {
 }
 
 func TestHTTPValidation(t *testing.T) {
+	root := t.TempDir()
 	mk := func(listen, env string, enabled bool) *Config {
 		c := base(t)
+		c.Backend.Workspace = root
+		c.Backend.PilotRoot = root
+		c.Backend.DBPath = filepath.Join(root, "src", "db", "mpm.db")
+		c.Audit.Path = filepath.Join(root, "audit", "gateway.log")
 		c.Transports.HTTP = HTTP{Enabled: enabled, Listen: listen, BearerTokenEnv: env}
 		return &c
 	}

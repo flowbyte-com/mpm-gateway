@@ -15,6 +15,7 @@ p = root / "mpm-gateway.json"
 cfg = json.loads(p.read_text())
 cfg["backend"]["workspace"] = str(root / "pilot-workspace")
 cfg["backend"]["db_path"] = str(root / "pilot-workspace" / "src" / "db" / "mpm.db")
-cfg["audit"]["path"] = str(root / "audit" / "gateway.log")
+cfg["backend"]["pilot_root"] = str(root / "pilot-workspace")
+cfg["audit"]["path"] = str(root / "pilot-workspace" / "audit" / "gateway.log")
 p.write_text(json.dumps(cfg, indent=2) + "\n")
 print(f"pilot config pinned to checkout: {root}")

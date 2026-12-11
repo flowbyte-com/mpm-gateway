@@ -23,6 +23,7 @@ type Backend struct {
 	SHA256    string `json:"sha256"`
 	Workspace string `json:"workspace"`
 	DBPath    string `json:"db_path"`
+	PilotRoot string `json:"pilot_root"`
 	SessionID string `json:"session_id"`
 }
 
@@ -113,9 +114,35 @@ func (c *Config) Validate() error {
 	if c.Backend.SHA256 == "" {
 		return fmt.Errorf("config: backend.sha256 is required (pinned backend identity)")
 	}
-	ws := filepath.Clean(c.Backend.Workspace)
-	if ws == ProductionWorkspace || strings.HasPrefix(ws, ProductionWorkspace+"/") {
-		return fmt.Errorf("config: backend.workspace must never be the production workspace (%s)", ProductionWorkspace)
+	// R5: positive authorisation of an exact disposable pilot root.
+	if c.Backend.PilotRoot == "" {
+		return fmt.Errorf("config: backend.pilot_root is required (exact authorised pilot root)")
+	}
+	root, err := filepath.EvalSymlinks(c.Backend.PilotRoot)
+	if err != nil {
+		return fmt.Errorf("config: resolve pilot_root: %w", err)
+	}
+	ws, err := filepath.EvalSymlinks(c.Backend.Workspace)
+	if err != nil {
+		return fmt.Errorf("config: resolve workspace: %w", err)
+	}
+	if ws != root {
+		return fmt.Errorf("config: workspace must equal the exact authorised pilot root (%s != %s)", ws, root)
+	}
+	if root == ProductionWorkspace || strings.HasPrefix(root, ProductionWorkspace+"/") {
+		return fmt.Errorf("config: pilot_root must never be the production workspace (%s)", ProductionWorkspace)
+	}
+	wantDB := filepath.Join(root, "src", "db", "mpm.db")
+	if c.Backend.DBPath != wantDB {
+		return fmt.Errorf("config: db_path must equal the pilot database %s (got %s)", wantDB, c.Backend.DBPath)
+	}
+	// R3: audit destination must be inside the authorised pilot root.
+	auditPath, err := filepath.Abs(c.Audit.Path)
+	if err != nil {
+		return fmt.Errorf("config: resolve audit path: %w", err)
+	}
+	if auditPath != root && !strings.HasPrefix(auditPath, root+string(os.PathSeparator)) {
+		return fmt.Errorf("config: audit.path must be inside the authorised pilot root (%s)", root)
 	}
 	if c.Backend.SessionID == "" {
 		return fmt.Errorf("config: backend.session_id is required (audit attribution)")

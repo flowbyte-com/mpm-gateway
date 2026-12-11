@@ -27,6 +27,12 @@ var Bwrap = "/usr/bin/bwrap"
 // pinned) with workspace mounted at /workspace. env supplies the minimal
 // child environment (already sanitised by the caller).
 func Argv(cfg *config.Config, env map[string]string) ([]string, error) {
+	return ArgvForExecutable(cfg, env, cfg.Backend.Binary)
+}
+
+// ArgvForExecutable binds one already-verified executable path. Callers must
+// have established the identity of that path before invoking this function.
+func ArgvForExecutable(cfg *config.Config, env map[string]string, executable string) ([]string, error) {
 	ws, err := filepath.EvalSymlinks(cfg.Backend.Workspace)
 	if err != nil {
 		return nil, fmt.Errorf("sandbox: resolve workspace: %w", err)
@@ -50,7 +56,7 @@ func Argv(cfg *config.Config, env map[string]string) ([]string, error) {
 		"--ro-bind", "/lib", "/lib",
 		"--ro-bind", "/lib64", "/lib64",
 		"--ro-bind", "/etc", "/etc",
-		"--ro-bind", cfg.Backend.Binary, "/backend/mpm-mcp",
+		"--ro-bind", executable, "/backend/mpm-mcp",
 		"--bind", ws, "/workspace",
 		"--tmpfs", "/tmp",
 		"--proc", "/proc",
