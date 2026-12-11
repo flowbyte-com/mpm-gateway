@@ -19,7 +19,15 @@ var preserveDB string
 func TestMain(m *testing.M) {
 	// -short = portable subset: no local pinned backend or seeded workspace
 	// on generic runners. Full suite stays host-dependent by design.
-	if testing.Short() {
+	// testing.Short() is unavailable before flag.Parse in TestMain; inspect
+	// the process arguments directly for the portable subset.
+	shortMode := false
+	for _, arg := range os.Args[1:] {
+		if arg == "-test.short=true" || arg == "-test.short" {
+			shortMode = true
+		}
+	}
+	if shortMode {
 		os.Exit(m.Run())
 	}
 	// Resolve the pilot DB without thetesting.T helper.
