@@ -25,6 +25,10 @@ jobs:
         run: go vet ./...
       - name: Build
         run: go build ./...
+      - name: Seed synthetic pilot workspace
+        run: |
+          ./scripts/seed-pilot.sh
+          ./scripts/seed-canaries.sh
       - name: Tests
         run: go test -count=1 ./...
       - name: Race tests
