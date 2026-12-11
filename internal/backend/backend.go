@@ -31,6 +31,7 @@ type Backend struct {
 	cfg     *config.Config
 	timeout time.Duration
 	sem     chan struct{}
+	gate    chan struct{} // context-aware replacement for session mutex
 
 	mu      sync.Mutex
 	client  *client.Client
@@ -46,7 +47,7 @@ type Backend struct {
 func New(cfg *config.Config) (*Backend, error) {
 	// Under the single outer boundary there is no nested isolator: both
 	// processes are already confined by the launcher's bwrap namespace.
-	if os.Getenv("MPM_GATEWAY_OUTER_BOUNDARY") != "1" {
+	if os.Getenv("MPM_GATEWAY_WORKER_TOKEN") == "" {
 		if err := sandbox.Preflight(cfg); err != nil {
 			return nil, err
 		}
@@ -67,7 +68,7 @@ func New(cfg *config.Config) (*Backend, error) {
 		execPath = staged.Path
 	}
 	exec := &sealed.Executable{Path: execPath, SHA256: cfg.Backend.SHA256}
-	if os.Getenv("MPM_GATEWAY_OUTER_BOUNDARY") != "1" {
+	if os.Getenv("MPM_GATEWAY_WORKER_TOKEN") == "" {
 		if err := sandbox.AssertProdInvisible(cfg); err != nil {
 			return nil, fmt.Errorf("backend: %w", err)
 		}
@@ -77,7 +78,14 @@ func New(cfg *config.Config) (*Backend, error) {
 		exec:    exec,
 		timeout: time.Duration(cfg.Limits.BackendTimeoutMs) * time.Millisecond,
 		sem:     make(chan struct{}, cfg.Limits.MaxConcurrency),
+		gate:    bufferChan(1),
 	}, nil
+}
+
+func bufferChan(n int) chan struct{} {
+	c := make(chan struct{}, n)
+	c <- struct{}{}
+	return c
 }
 
 func digestFile(path string) (string, error) {
@@ -150,8 +158,12 @@ func firstText(res *mcp.CallToolResult) string {
 // use and respawning after a recorded failure. A respawn never retries a
 // mutation: every gateway operation is a fresh caller-driven request.
 func (b *Backend) session(ctx context.Context) (*client.Client, uint64, error) {
-	b.mu.Lock()
-	defer b.mu.Unlock()
+	select {
+	case <-b.gate:
+		defer func() { b.gate <- struct{}{} }()
+	case <-ctx.Done():
+		return nil, 0, fmt.Errorf("backend: session wait cancelled: %w", ctx.Err())
+	}
 	if b.client != nil && !b.broken {
 		return b.client, b.gen, nil
 	}
@@ -179,7 +191,7 @@ func (b *Backend) session(ctx context.Context) (*client.Client, uint64, error) {
 			return nil, 0, err
 		}
 	}
-	if os.Getenv("MPM_GATEWAY_OUTER_BOUNDARY") == "1" {
+	if os.Getenv("MPM_GATEWAY_WORKER_TOKEN") != "" {
 		env["MPM_WORKSPACE"] = "/pilot"
 		env["MPM_REQUIRED_DB_PATH"] = "/pilot/src/db/mpm.db"
 		env["HOME"] = "/pilot"

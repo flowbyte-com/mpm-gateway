@@ -11,7 +11,10 @@ Status: RCN-002 working implementation, locally verified. Not deployed,
 not published, no tunnel activated.
 
 CLI: `mpm-gateway --help`, `--version` (alias: `version`), `doctor`,
-`tools`, `serve`.
+`tools`. `serve` is a worker mode: direct invocation refuses to run. Use
+`python3 scripts/launch-sandbox.py --manifest <operator manifest> --config
+mpm-gateway.json` to establish the single outer boundary and start the
+stdio worker. HTTP is deferred to RCN-003 and refused by config and serve.
 
 ## Quickstart (local only, no root)
 

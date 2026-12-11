@@ -12,6 +12,7 @@ package main
 
 import (
 	"context"
+	"crypto/subtle"
 	"flag"
 	"fmt"
 	"io"
@@ -232,24 +233,30 @@ func cmdServe(fs *flag.FlagSet) {
 		os.Exit(1)
 	}
 	cfg := loadConfig(fs)
-	outer := os.Getenv("MPM_GATEWAY_OUTER_BOUNDARY") == "1"
-	if outer {
-		// Trusted launcher already verified the sealed gateway and backend
-		// bytes and established the single OS boundary. Never re-enter a
-		// nested namespace or accept a mutable backend pathname here.
-		if os.Getenv("MPM_GATEWAY_BACKEND") == "" {
-			fmt.Fprintln(os.Stderr, "serve refused: outer boundary marker requires launcher-supplied sealed backend")
-			os.Exit(1)
-		}
-		if cfg.Transports.HTTP.Enabled {
-			fmt.Fprintln(os.Stderr, "serve refused: HTTP transport deferred to RCN-003")
-			os.Exit(1)
-		}
-		// The launcher already verified the backend against the manifest
-		// before sealing it; the configured host path is intentionally not
-		// visible inside this boundary and is not re-digested here.
-	} else if fail := runDoctorChecks(cfg); fail {
-		fmt.Fprintln(os.Stderr, "serve refused: doctor checks failed (see above)")
+	// R3: no legacy unconfined serving path. serve is a worker mode that
+	// only the trusted launcher's sealed token can activate. A forged env
+	// marker alone is insufficient: the token must match the launcher's
+	// sealed token file inside the boundary.
+	if os.Getenv("MPM_GATEWAY_WORKER_TOKEN") == "" {
+		fmt.Fprintln(os.Stderr, "serve refused: worker mode requires trusted launcher token")
+		os.Exit(1)
+	}
+	tokenFile := os.Getenv("MPM_GATEWORKER_TOKEN_FILE")
+	if tokenFile == "" {
+		fmt.Fprintln(os.Stderr, "serve refused: launcher token file missing")
+		os.Exit(1)
+	}
+	sealedToken, err := os.ReadFile(tokenFile)
+	if err != nil || subtle.ConstantTimeCompare(sealedToken, []byte(os.Getenv("MPM_GATEWAY_WORKER_TOKEN"))) != 1 {
+		fmt.Fprintln(os.Stderr, "serve refused: worker token mismatch")
+		os.Exit(1)
+	}
+	if os.Getenv("MPM_GATEWAY_BACKEND") == "" {
+		fmt.Fprintln(os.Stderr, "serve refused: launcher-supplied sealed backend required")
+		os.Exit(1)
+	}
+	if cfg.Transports.HTTP.Enabled {
+		fmt.Fprintln(os.Stderr, "serve refused: HTTP transport deferred to RCN-003")
 		os.Exit(1)
 	}
 	log, err := audit.Open(cfg.Audit.Path)

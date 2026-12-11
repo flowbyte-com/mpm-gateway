@@ -14,7 +14,7 @@ The manifest (not the mutable serving config) supplies pilot_root and the
 approved digests. It is operator-controlled authority outside the data
 selection config. The launcher refuses mismatches and any HTTP transport.
 """
-import argparse, ctypes, hashlib, json, os, subprocess, sys, tempfile
+import argparse, ctypes, hashlib, json, os, secrets, subprocess, sys, tempfile
 
 F_ADD_SEALS = 1033
 F_SEAL_SEAL = 0x0001
@@ -80,8 +80,10 @@ def main():
     sandbox_cfg["backend"]["db_path"] = "/pilot/src/db/mpm.db"
     sandbox_cfg["audit"]["path"] = "/pilot/audit/gateway.log"
     cfg_fd = sealed_memfd(json.dumps(sandbox_cfg).encode(), "gw-config")
+    worker_token = secrets.token_hex(32)
+    token_fd = sealed_memfd(worker_token.encode(), "gw-worker-token")
     # fds must survive bwrap exec so /proc/self/fd/N remains resolvable.
-    for fd in (gw_fd, be_fd, cfg_fd):
+    for fd in (gw_fd, be_fd, cfg_fd, token_fd):
         os.set_inheritable(fd, True)
 
     argv = [
@@ -91,15 +93,19 @@ def main():
         "--ro-bind", "/lib", "/lib",
         "--ro-bind", "/lib64", "/lib64",
         "--ro-bind", "/etc", "/etc",
+        # --file copies sealed bytes to an executable destination; the
+        # destination is inside a tmpfs and we make it 0555 via chmod.
         "--file", str(gw_fd), "/gateway",
         "--chmod", "0555", "/gateway",
         "--file", str(be_fd), "/backend",
         "--chmod", "0555", "/backend",
-        "--file", str(cfg_fd), "/gateway-config.json",
+        "--ro-bind-data", str(cfg_fd), "/gateway-config.json",
+        "--ro-bind-data", str(token_fd), "/gateway-worker-token",
         "--bind", root, "/pilot",
         "--chdir", "/pilot",
         "--tmpfs", "/tmp", "--proc", "/proc", "--dev", "/dev",
-        "--setenv", "MPM_GATEWAY_OUTER_BOUNDARY", "1",
+        "--setenv", "MPM_GATEWAY_WORKER_TOKEN", worker_token,
+        "--setenv", "MPM_GATEWORKER_TOKEN_FILE", "/gateway-worker-token",
         "--setenv", "MPM_GATEWAY_BACKEND", "/backend",
         "--setenv", "HOME", "/pilot",
         "--setenv", "TMPDIR", "/tmp",

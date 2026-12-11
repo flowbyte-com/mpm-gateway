@@ -25,6 +25,41 @@ func testConfig(t *testing.T) *config.Config {
 	return cfg
 }
 
+// portableConfig builds a self-contained synthetic config for refusal
+// tests. No host-pinned paths are needed: each test reaches the exact
+// refusal condition it names (digest, symlink or missing isolator).
+func portableConfig(t *testing.T) *config.Config {
+	t.Helper()
+	root := t.TempDir()
+	ws := filepath.Join(root, "pilot")
+	if err := os.MkdirAll(filepath.Join(ws, "src", "db"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	bin := filepath.Join(root, "backend")
+	if err := os.WriteFile(bin, []byte("#!/bin/sh\nexit 0\n"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	sum, err := Digest(bin)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return &config.Config{
+		Backend: config.Backend{
+			Binary: bin, SHA256: sum, Workspace: ws,
+			DBPath: filepath.Join(ws, "src", "db", "mpm.db"), PilotRoot: ws,
+			SessionID: "portable-test",
+		},
+		Transports: config.Transports{Stdio: config.Stdio{Enabled: true}},
+		Limits: config.Limits{
+			MaxQueryChars: 300, DefaultLimit: 10, MaxLimit: 25,
+			MaxRequestBytes: 8192, MaxResponseBytes: 32768,
+			BackendTimeoutMs: 30000, MaxConcurrency: 8,
+		},
+		Audit:     config.Audit{Path: filepath.Join(ws, "audit.log")},
+		Isolation: config.Isolation{Backend: "bubblewrap"},
+	}
+}
+
 // marshalResult renders a backend result to searchable text.
 func resultText(t *testing.T, res interface{}) string {
 	t.Helper()
@@ -104,7 +139,7 @@ func TestBackendExcludesSoftDeleted(t *testing.T) {
 }
 
 func TestBackendDigestMismatchRefused(t *testing.T) {
-	cfg := testConfig(t)
+	cfg := portableConfig(t)
 	cfg.Backend.SHA256 = "0000000000000000000000000000000000000000000000000000000000000000"
 	if _, err := New(cfg); err == nil {
 		t.Error("digest mismatch: expected refusal")
@@ -112,7 +147,7 @@ func TestBackendDigestMismatchRefused(t *testing.T) {
 }
 
 func TestSymlinkedWorkspaceRefused(t *testing.T) {
-	cfg := testConfig(t)
+	cfg := portableConfig(t)
 	link := filepath.Join(t.TempDir(), "ws-link")
 	if err := os.Symlink(cfg.Backend.Workspace, link); err != nil {
 		t.Skip("symlinks unsupported here")
