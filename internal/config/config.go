@@ -1,8 +1,8 @@
 // Package config loads and validates the gateway configuration.
 //
 // There are no silent defaults for anything that selects data: the pilot
-// workspace, database path, and backend binary must be explicit absolute
-// paths. Validation fails closed.
+// workspace, database path, backend binary, operational mode and fixed
+// identity must be explicit absolute paths/values. Validation fails closed.
 package config
 
 import (
@@ -15,35 +15,67 @@ import (
 	"strings"
 )
 
-const ProductionWorkspace = "/home/v/.mpm"
+const (
+	ProductionWorkspace = "/home/v/.mpm"
+	ModeSyntheticPilot  = "synthetic_pilot"
+	ModeAuthorisedLive  = "authorised_live"
+)
 
 // Backend selects the pinned MPM backend.
 type Backend struct {
-	Binary    string `json:"binary"`
-	SHA256    string `json:"sha256"`
-	Workspace string `json:"workspace"`
-	DBPath    string `json:"db_path"`
-	PilotRoot string `json:"pilot_root"`
-	SessionID string `json:"session_id"`
+	Binary         string `json:"binary"`
+	SHA256         string `json:"sha256"`
+	Workspace      string `json:"workspace"`
+	DBPath         string `json:"db_path"`
+	PilotRoot      string `json:"pilot_root"`
+	SessionID      string `json:"session_id"`
+	ExposeAllTools bool   `json:"expose_all_tools"`
 }
 
-// Transports selects which front doors are enabled.
+// Transports selects which front doors are enabled. Native HTTP is deferred.
 type Transports struct {
 	Stdio Stdio `json:"stdio"`
 	HTTP  HTTP  `json:"http"`
 }
 
-// Stdio is the local-process transport (local trust, like mpm-mcp).
 type Stdio struct {
 	Enabled bool `json:"enabled"`
 }
 
-// HTTP is the loopback Streamable-HTTP transport. Requires an explicit
-// bearer token reference and a loopback listen address.
 type HTTP struct {
 	Enabled        bool   `json:"enabled"`
 	Listen         string `json:"listen"`
 	BearerTokenEnv string `json:"bearer_token_env"`
+}
+
+// Tunnel selects the official OpenAI tunnel client and a credential reference.
+// Literal credentials are never stored here.
+type Tunnel struct {
+	ID               string `json:"id"`
+	ClientExecutable string `json:"client_executable"`
+	ClientSHA256     string `json:"client_sha256"`
+	CredentialRef    string `json:"credential_ref"`
+	ProfilePath      string `json:"profile_path"`
+	HealthURLFile    string `json:"health_url_file"`
+	HealthListen     string `json:"health_listen"`
+}
+
+// Identity is the fixed institutional attribution. It is trusted launch
+// configuration, never caller input.
+type Identity struct {
+	AgentID   string `json:"agent_id"`
+	ProjectID string `json:"project_id"`
+	Address   string `json:"address"`
+}
+
+// Managed describes the operator-installed user service and bounded logs.
+type Managed struct {
+	UnitName     string `json:"unit_name"`
+	RuntimeDir   string `json:"runtime_dir"`
+	LogPath      string `json:"log_path"`
+	ManifestPath string `json:"manifest_path,omitempty"`
+	LauncherPath string `json:"launcher_path,omitempty"`
+	ServiceSec   int    `json:"service_timeout_sec"`
 }
 
 // Limits bounds every request, response, and backend call.
@@ -57,27 +89,35 @@ type Limits struct {
 	MaxConcurrency   int `json:"max_concurrency"`
 }
 
-// Audit selects the append-only access log.
+// Audit selects the append-only access log. In live mode Root is the separate
+// authorised log boundary outside the institutional data directory.
 type Audit struct {
 	Path string `json:"path"`
+	Root string `json:"root,omitempty"`
 }
 
-// Isolation selects the OS boundary mechanism.
 type Isolation struct {
 	Backend string `json:"backend"`
 }
 
 // Config is the full gateway configuration.
 type Config struct {
+	Mode       string     `json:"mode"`
 	Backend    Backend    `json:"backend"`
+	Tunnel     Tunnel     `json:"tunnel,omitempty"`
+	Identity   Identity   `json:"identity,omitempty"`
+	Managed    Managed    `json:"managed,omitempty"`
+	Operations []string   `json:"permitted_operations,omitempty"`
 	Transports Transports `json:"transports"`
 	Limits     Limits     `json:"limits"`
 	Audit      Audit      `json:"audit"`
 	Isolation  Isolation  `json:"isolation"`
 }
 
-// Load reads path with strict decoding (unknown fields rejected) and
-// validates. It returns the config and its canonical absolute path.
+// IsLive reports whether this configuration selects authorised live mode.
+func (c *Config) IsLive() bool { return c != nil && c.Mode == ModeAuthorisedLive }
+
+// Load reads path with strict decoding (unknown fields rejected) and validates.
 func Load(path string) (*Config, error) {
 	raw, err := os.ReadFile(path)
 	if err != nil {
@@ -95,9 +135,19 @@ func Load(path string) (*Config, error) {
 	return &c, nil
 }
 
+// allowedLiveRoot is overridden only in managedtest builds for disposable
+// live-mode fixtures. The accepted binary always requires the authoritative
+// production root.
+func allowedLiveRoot() string { return liveRootDefault() }
+
 // Validate fails closed on anything that could select the wrong data,
-// open the wrong listener, or run without a boundary.
+// open the wrong listener, run without a boundary, or mix up modes.
 func (c *Config) Validate() error {
+	switch c.Mode {
+	case ModeSyntheticPilot, ModeAuthorisedLive:
+	default:
+		return fmt.Errorf("config: mode must be %q or %q (got %q)", ModeSyntheticPilot, ModeAuthorisedLive, c.Mode)
+	}
 	for name, p := range map[string]string{
 		"backend.binary":    c.Backend.Binary,
 		"backend.workspace": c.Backend.Workspace,
@@ -114,10 +164,19 @@ func (c *Config) Validate() error {
 	if c.Backend.SHA256 == "" {
 		return fmt.Errorf("config: backend.sha256 is required (pinned backend identity)")
 	}
-	// R5: positive authorisation of an exact disposable pilot root.
 	if c.Backend.PilotRoot == "" {
-		return fmt.Errorf("config: backend.pilot_root is required (exact authorised pilot root)")
+		return fmt.Errorf("config: backend.pilot_root is required (exact authorised root)")
 	}
+	if c.Backend.SessionID == "" {
+		return fmt.Errorf("config: backend.session_id is required (audit attribution)")
+	}
+	if c.Isolation.Backend != "bubblewrap" {
+		return fmt.Errorf("config: isolation.backend must be %q (only verified mechanism)", "bubblewrap")
+	}
+	if !c.Transports.Stdio.Enabled || c.Transports.HTTP.Enabled {
+		return fmt.Errorf("config: stdio must be enabled and HTTP disabled (deferred to RCN-003)")
+	}
+
 	root, err := filepath.EvalSymlinks(c.Backend.PilotRoot)
 	if err != nil {
 		return fmt.Errorf("config: resolve pilot_root: %w", err)
@@ -127,48 +186,70 @@ func (c *Config) Validate() error {
 		return fmt.Errorf("config: resolve workspace: %w", err)
 	}
 	if ws != root {
-		return fmt.Errorf("config: workspace must equal the exact authorised pilot root (%s != %s)", ws, root)
-	}
-	if root == ProductionWorkspace || strings.HasPrefix(root, ProductionWorkspace+"/") {
-		return fmt.Errorf("config: pilot_root must never be the production workspace (%s)", ProductionWorkspace)
+		return fmt.Errorf("config: workspace must equal the exact authorised root (%s != %s)", ws, root)
 	}
 	wantDB := filepath.Join(root, "src", "db", "mpm.db")
 	if c.Backend.DBPath != wantDB {
-		return fmt.Errorf("config: db_path must equal the pilot database %s (got %s)", wantDB, c.Backend.DBPath)
+		return fmt.Errorf("config: db_path must equal the authoritative database %s (got %s)", wantDB, c.Backend.DBPath)
 	}
-	// R3: audit destination must be inside the authorised pilot root.
 	auditPath, err := filepath.Abs(c.Audit.Path)
 	if err != nil {
 		return fmt.Errorf("config: resolve audit path: %w", err)
 	}
-	if auditPath != root && !strings.HasPrefix(auditPath, root+string(os.PathSeparator)) {
-		return fmt.Errorf("config: audit.path must be inside the authorised pilot root (%s)", root)
-	}
-	if c.Backend.SessionID == "" {
-		return fmt.Errorf("config: backend.session_id is required (audit attribution)")
-	}
-	if !c.Transports.Stdio.Enabled && !c.Transports.HTTP.Enabled {
-		return fmt.Errorf("config: at least one transport must be enabled")
-	}
-	if c.Transports.HTTP.Enabled {
-		return fmt.Errorf("config: HTTP transport is deferred to RCN-003; stdio is the sole operational transport")
-	}
-	if false {
-		host, _, err := net.SplitHostPort(c.Transports.HTTP.Listen)
+	insideRoot := auditPath == root || strings.HasPrefix(auditPath, root+string(os.PathSeparator))
+
+	if c.Mode == ModeSyntheticPilot {
+		if root == ProductionWorkspace || strings.HasPrefix(root, ProductionWorkspace+"/") {
+			return fmt.Errorf("config: synthetic pilot root must never be the live workspace (%s)", ProductionWorkspace)
+		}
+		if !insideRoot {
+			return fmt.Errorf("config: synthetic-mode audit.path must be inside the pilot root (%s)", root)
+		}
+	} else {
+		wantRoot := ProductionWorkspace
+		if override := allowedLiveRoot(); override != "" {
+			wantRoot = override
+		}
+		if os.Getenv("MPM_GATEWAY_WORKER_TOKEN") != "" && root == "/pilot" {
+			wantRoot = "/pilot" // confined worker path inside the outer boundary
+		}
+		if root != wantRoot {
+			return fmt.Errorf("config: live mode requires exact authoritative root %s (got %s)", wantRoot, root)
+		}
+		if insideRoot {
+			return fmt.Errorf("config: live-mode audit.path must be outside the institutional data directory")
+		}
+		if c.Audit.Root == "" || !filepath.IsAbs(c.Audit.Root) {
+			return fmt.Errorf("config: live mode requires an absolute audit.root outside the institutional data directory")
+		}
+		ar, err := filepath.EvalSymlinks(c.Audit.Root)
 		if err != nil {
-			return fmt.Errorf("config: http.listen %q is not host:port: %w", c.Transports.HTTP.Listen, err)
+			return fmt.Errorf("config: resolve audit.root: %w", err)
 		}
-		ip := net.ParseIP(host)
-		if ip == nil || !ip.IsLoopback() {
-			return fmt.Errorf("config: http.listen must be loopback (127.x or ::1), got %q — refusing non-loopback listener", host)
+		if !strings.HasPrefix(auditPath, ar+string(os.PathSeparator)) {
+			return fmt.Errorf("config: live-mode audit.path must be inside audit.root (%s)", ar)
 		}
-		if c.Transports.HTTP.BearerTokenEnv == "" {
-			return fmt.Errorf("config: http.bearer_token_env is required when HTTP is enabled (no unauthenticated HTTP)")
+		if !c.Backend.ExposeAllTools {
+			return fmt.Errorf("config: live mode requires backend.expose_all_tools=true (verified backend invariant)")
+		}
+		if c.Identity.AgentID != "omega" || c.Identity.ProjectID != "cpj-f2fe1ca0fc4475d6" || c.Identity.Address != "omega" {
+			return fmt.Errorf("config: live mode requires fixed identity omega/cpj-f2fe1ca0fc4475d6/omega")
+		}
+		// The confined worker receives a stripped config; tunnel and service
+		// fields are trusted-launcher concerns, never worker inputs.
+		if os.Getenv("MPM_GATEWAY_WORKER_TOKEN") == "" {
+			if c.Tunnel.ID == "" || c.Tunnel.ClientExecutable == "" || c.Tunnel.ClientSHA256 == "" || c.Tunnel.CredentialRef == "" {
+				return fmt.Errorf("config: live mode requires tunnel id, pinned client and credential reference")
+			}
+			if !strings.HasPrefix(c.Tunnel.CredentialRef, "file:") && !strings.HasPrefix(c.Tunnel.CredentialRef, "env:") {
+				return fmt.Errorf("config: tunnel.credential_ref must be a file: or env: reference (no literals)")
+			}
+			if c.Managed.UnitName == "" || c.Managed.RuntimeDir == "" || c.Managed.LogPath == "" {
+				return fmt.Errorf("config: live mode requires managed unit, runtime dir and log path")
+			}
 		}
 	}
-	if c.Isolation.Backend != "bubblewrap" {
-		return fmt.Errorf("config: isolation.backend must be %q (only verified mechanism)", "bubblewrap")
-	}
+
 	l := c.Limits
 	if l.MaxQueryChars <= 0 || l.MaxQueryChars > 2000 {
 		return fmt.Errorf("config: limits.max_query_chars out of range (1..2000)")
@@ -188,5 +269,6 @@ func (c *Config) Validate() error {
 	if l.MaxConcurrency <= 0 || l.MaxConcurrency > 32 {
 		return fmt.Errorf("config: limits.max_concurrency out of range (1..32)")
 	}
+	_ = net.SplitHostPort // HTTP deferred; import retained for compatibility
 	return nil
 }

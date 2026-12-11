@@ -120,13 +120,17 @@ func (b *Backend) Call(ctx context.Context, call policy.BackendCall) (interface{
 	if err != nil {
 		return nil, err
 	}
-	req := mcp.CallToolRequest{Params: mcp.CallToolParams{
-		Name: call.Tool,
-		Arguments: map[string]interface{}{
-			"action": call.Action,
-			"params": call.Params,
-		},
-	}}
+	args := map[string]interface{}{}
+	if call.Action == "" {
+		// Tools without an action envelope (mpm_resolve) take flat params.
+		for k, v := range call.Params {
+			args[k] = v
+		}
+	} else {
+		args["action"] = call.Action
+		args["params"] = call.Params
+	}
+	req := mcp.CallToolRequest{Params: mcp.CallToolParams{Name: call.Tool, Arguments: args}}
 	res, err := c.CallTool(ctx, req)
 	if err != nil {
 		b.markBroken(gen)

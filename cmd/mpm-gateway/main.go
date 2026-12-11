@@ -23,6 +23,7 @@ import (
 	"os/exec"
 	"os/signal"
 	"path/filepath"
+	"strconv"
 	"syscall"
 	"time"
 
@@ -30,6 +31,7 @@ import (
 	"github.com/flowbyte-com/mpm-gateway/internal/backend"
 	"github.com/flowbyte-com/mpm-gateway/internal/config"
 	"github.com/flowbyte-com/mpm-gateway/internal/gateway"
+	"github.com/flowbyte-com/mpm-gateway/internal/managed"
 	"github.com/flowbyte-com/mpm-gateway/internal/policy"
 	"github.com/flowbyte-com/mpm-gateway/internal/sandbox"
 	"github.com/flowbyte-com/mpm-gateway/internal/version"
@@ -48,13 +50,31 @@ func main() {
 	case "version", "--version", "-V":
 		cmdVersion(flagSet("version"))
 	case "doctor":
-		cmdDoctor(flagSet("doctor"))
+		cmdManagedDoctor(flagSet("doctor"))
 	case "tools":
 		cmdTools(flagSet("tools"))
 	case "serve":
 		cmdServe(flagSet("serve"))
+	case "setup":
+		cmdSetup(flagSet("setup"))
+	case "config":
+		cmdConfig(flagSet("config"))
+	case "start":
+		cmdStart(flagSet("start"))
+	case "stop":
+		cmdStop(flagSet("stop"))
+	case "restart":
+		cmdRestart(flagSet("restart"))
+	case "status":
+		cmdStatus(flagSet("status"))
+	case "logs":
+		cmdLogs(flagSet("logs"))
 	case "_frameguard":
 		cmdFrameGuard(os.Args[2:])
+	case "_tunnel-run":
+		cmdTunnelRun(flagSet("_tunnel-run"))
+	case "_tunnel-mcp":
+		cmdTunnelMCP(os.Args[2:])
 	default:
 		fmt.Fprintf(os.Stderr, "unknown command %q\n", os.Args[1])
 		usage()
@@ -66,23 +86,55 @@ func usage() {
 	fmt.Fprintf(os.Stderr, `mpm-gateway %s — isolated MCP gateway for a pilot MPM workspace.
 
 Commands:
+  setup --config PATH       create an operator-owned 0600 configuration
+  config --config PATH      sanitised configuration view [--json]
+  doctor --config PATH      verify identity, mode, boundary and invariants
+  tools --config PATH       show the effective read allowlist
+  start|stop|restart --config PATH
+                            manage the operator-installed user service
+  status --config PATH      sanitised service/health view [--json]
+  logs --config PATH        bounded, redacted journal tail [--limit N]
   version [--config PATH]   build + backend identity
-  doctor [--config PATH]    verify boundary, config, backend (explains failures)
-  tools [--config PATH]     show the effective tool allowlist
-  serve --config PATH [--transport stdio|http]
-                            run the gateway (HTTP binds loopback only)
+  serve --config PATH       sealed-token stdio worker (launcher only)
 
-Config defaults to %s when --config is omitted, except serve which
-requires --config explicitly. The gateway never falls back to the
-production workspace: only the configured absolute pilot path is used.
-`, version.Version, defaultConfig)
+OpenAI Secure MCP Tunnel is the only supported transport. Native HTTP and
+direct unconfined serving are refused. Live institutional mode is never
+activated by setup, install, update or synthetic testing.
+`, version.Version)
 }
 
 func flagSet(cmd string) *flag.FlagSet {
 	fs := flag.NewFlagSet(cmd, flag.ContinueOnError)
 	fs.String("config", defaultConfig, "path to gateway config JSON")
 	if cmd == "serve" {
-		fs.String("transport", "stdio", "transport to serve: stdio or http")
+		fs.String("transport", "stdio", "transport to serve: stdio (only supported transport)")
+	}
+	if cmd == "config" || cmd == "status" || cmd == "doctor" {
+		fs.Bool("json", false, "emit JSON")
+	}
+	if cmd == "logs" {
+		fs.Int("limit", 100, "bounded number of journal lines")
+		fs.Bool("follow", false, "follow journal (explicit operator termination)")
+	}
+	if cmd == "setup" {
+		fs.String("mode", config.ModeSyntheticPilot, "synthetic_pilot or authorised_live")
+		fs.String("pilot-root", "", "authoritative workspace root")
+		fs.String("backend", "", "pinned mpm-mcp executable")
+		fs.String("backend-sha256", "", "pinned mpm-mcp digest")
+		fs.String("db-path", "", "authoritative database path")
+		fs.String("session-id", "gw-pilot-001", "backend session identity")
+		fs.Bool("expose-all-tools", true, "required backend tool-exposure invariant")
+		fs.String("tunnel-id", "", "OpenAI tunnel identifier")
+		fs.String("tunnel-client", "", "official tunnel-client executable")
+		fs.String("tunnel-client-sha256", "", "pinned tunnel-client digest")
+		fs.String("credential-ref", "", "file: or env: credential reference (never a literal)")
+		fs.String("manifest", "", "launcher manifest path")
+		fs.String("launcher", "", "trusted launch-sandbox.py path")
+		fs.String("unit", "mpm-gateway.service", "systemd user unit name")
+		fs.String("runtime-dir", "", "private runtime directory")
+		fs.String("log-path", "", "bounded operational log path")
+		fs.String("audit-path", "", "metadata-only audit path")
+		fs.String("audit-root", "", "live-mode separate audit root")
 	}
 	if err := fs.Parse(os.Args[2:]); err != nil {
 		os.Exit(2)
@@ -121,18 +173,12 @@ func cmdVersion(fs *flag.FlagSet) {
 func cmdTools(fs *flag.FlagSet) {
 	_ = loadConfig(fs) // fail fast on an unreadable config; the list itself is static
 	fmt.Printf("gateway allowlist (%d operations):\n", len(policy.Ops))
-	// Explicit mapping for every op, including id-based ones (which need
-	// an id argument, so they cannot be demo-translated with "example").
-	mapping := map[string]policy.BackendCall{
-		"mpm_search_memories":  {Tool: "mpm_memory", Action: "query"},
-		"mpm_get_memory":       {Tool: "mpm_memory", Action: "show"},
-		"mpm_search_decisions": {Tool: "mpm_decisions", Action: "query"},
-		"mpm_get_decision":     {Tool: "mpm_decisions", Action: "show"},
-		"mpm_search_lessons":   {Tool: "mpm_lessons", Action: "search"},
-	}
 	for _, o := range policy.Ops {
-		m := mapping[o.Name]
-		fmt.Printf("  %-22s %s  → %s/%s\n", o.Name, o.Description, m.Tool, m.Action)
+		action := o.BackendAction
+		if action == "" {
+			action = "(flat params)"
+		}
+		fmt.Printf("  %-24s %s  → %s/%s\n", o.Name, o.Description, o.BackendTool, action)
 	}
 	fmt.Println("everything else is refused (default-deny, enforced on list and call).")
 }
@@ -410,4 +456,149 @@ func runDoctorChecks(cfg *config.Config) bool {
 		fmt.Fprintln(out, "CHECK isolation.prod-invisible PASS")
 	}
 	return fail
+}
+
+func cmdSetup(fs *flag.FlagSet) {
+	val := func(name string) string { return fs.Lookup(name).Value.String() }
+	b := lookupBool(fs, "expose-all-tools")
+	err := managed.Setup(managed.SetupOptions{
+		ConfigPath: val("config"), Mode: val("mode"), PilotRoot: val("pilot-root"),
+		BackendBinary: val("backend"), BackendSHA256: val("backend-sha256"),
+		BackendDBPath: val("db-path"), BackendSession: val("session-id"),
+		ExposeAllTools: b, TunnelID: val("tunnel-id"), TunnelClient: val("tunnel-client"),
+		TunnelClientSHA: val("tunnel-client-sha256"), CredentialRef: val("credential-ref"),
+		ManifestPath: val("manifest"), SandboxConfig: val("config"), LauncherPath: val("launcher"),
+		UnitName: val("unit"), RuntimeDir: val("runtime-dir"), LogPath: val("log-path"),
+		AuditPath: val("audit-path"), AuditRoot: val("audit-root"),
+	})
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "setup: %v\n", err)
+		os.Exit(1)
+	}
+	fmt.Printf("setup: wrote %s (0600); no credential value stored\n", val("config"))
+}
+
+func cmdConfig(fs *flag.FlagSet) {
+	cfg := loadConfig(fs)
+	b := lookupBool(fs, "json")
+	v := managed.View(cfg)
+	if b {
+		enc := json.NewEncoder(os.Stdout)
+		enc.SetIndent("", "  ")
+		_ = enc.Encode(v)
+		return
+	}
+	raw, _ := json.MarshalIndent(v, "", "  ")
+	fmt.Println(string(raw))
+}
+
+func printChecks(checks []managed.Check, asJSON bool) {
+	fail := false
+	for _, c := range checks {
+		if c.Status == "FAIL" {
+			fail = true
+		}
+		fmt.Printf("CHECK %-24s %s %s\n", c.Name, c.Status, c.Detail)
+	}
+	if fail {
+		fmt.Println("RESULT fail")
+		os.Exit(1)
+	}
+	fmt.Println("RESULT ok")
+	_ = asJSON
+}
+
+func cmdManagedDoctor(fs *flag.FlagSet) {
+	cfg := loadConfig(fs)
+	printChecks(managed.Doctor(cfg), false)
+}
+
+func cmdStart(fs *flag.FlagSet) {
+	if err := managed.Start(loadConfig(fs)); err != nil {
+		fmt.Fprintf(os.Stderr, "start: %v\n", err)
+		os.Exit(1)
+	}
+	fmt.Println("start: service active and end-to-end retrieval smoke passed")
+}
+
+func cmdStop(fs *flag.FlagSet) {
+	if err := managed.Stop(loadConfig(fs)); err != nil {
+		fmt.Fprintf(os.Stderr, "stop: %v\n", err)
+		os.Exit(1)
+	}
+	fmt.Println("stop: service stopped; runtime files removed")
+}
+
+func cmdRestart(fs *flag.FlagSet) {
+	if err := managed.Restart(loadConfig(fs)); err != nil {
+		fmt.Fprintf(os.Stderr, "restart: %v\n", err)
+		os.Exit(1)
+	}
+	fmt.Println("restart: service active and end-to-end retrieval smoke passed")
+}
+
+func cmdStatus(fs *flag.FlagSet) {
+	st, err := managed.Status(loadConfig(fs))
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "status: %v\n", err)
+		os.Exit(1)
+	}
+	b := lookupBool(fs, "json")
+	if b {
+		enc := json.NewEncoder(os.Stdout)
+		enc.SetIndent("", "  ")
+		_ = enc.Encode(st)
+		return
+	}
+	raw, _ := json.MarshalIndent(st, "", "  ")
+	fmt.Println(string(raw))
+}
+
+func cmdLogs(fs *flag.FlagSet) {
+	limit := lookupInt(fs, "limit")
+	follow := lookupBool(fs, "follow")
+	if err := managed.Logs(loadConfig(fs), limit, follow); err != nil {
+		fmt.Fprintf(os.Stderr, "logs: %v\n", err)
+		os.Exit(1)
+	}
+}
+
+func cmdTunnelRun(fs *flag.FlagSet) {
+	if err := managed.RunTunnel(loadConfig(fs)); err != nil {
+		fmt.Fprintf(os.Stderr, "tunnel: %v\n", err)
+		os.Exit(1)
+	}
+}
+
+func cmdTunnelMCP(args []string) {
+	fs := flag.NewFlagSet("_tunnel-mcp", flag.ContinueOnError)
+	cfg := fs.String("config", "", "sandbox config path")
+	man := fs.String("manifest", "", "launcher manifest path")
+	launcher := fs.String("launcher", "", "trusted launcher path")
+	if err := fs.Parse(args); err != nil || *cfg == "" || *man == "" {
+		fmt.Fprintln(os.Stderr, "_tunnel-mcp: --config and --manifest are required")
+		os.Exit(2)
+	}
+	if err := managed.TunnelMCP(*cfg, *man, *launcher); err != nil {
+		fmt.Fprintf(os.Stderr, "_tunnel-mcp: %v\n", err)
+		os.Exit(1)
+	}
+}
+
+func lookupBool(fs *flag.FlagSet, name string) bool {
+	f := fs.Lookup(name)
+	if f == nil {
+		return false
+	}
+	b, _ := strconv.ParseBool(f.Value.String())
+	return b
+}
+
+func lookupInt(fs *flag.FlagSet, name string) int {
+	f := fs.Lookup(name)
+	if f == nil {
+		return 0
+	}
+	n, _ := strconv.Atoi(f.Value.String())
+	return n
 }

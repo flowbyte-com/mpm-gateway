@@ -15,9 +15,22 @@ func testConfig() *config.Config {
 	}}
 }
 
-func TestOpsExactlyFive(t *testing.T) {
-	if len(Ops) != 5 {
-		t.Fatalf("public surface must be exactly 5 ops, got %d", len(Ops))
+func TestOpsExactlyApprovedReadSurface(t *testing.T) {
+	want := []string{
+		"mpm_search_memories", "mpm_get_memory", "mpm_search_decisions",
+		"mpm_get_decision", "mpm_search_lessons", "omega_get_context",
+		"omega_list_theories", "omega_get_theory", "omega_list_evidence",
+		"omega_search_references", "omega_get_reference", "omega_list_work",
+		"omega_get_work", "omega_assignment_inbox", "omega_assignment_show",
+		"omega_handoff_list", "omega_handoff_read", "omega_resolve_pointer",
+	}
+	if len(Ops) != len(want) {
+		t.Fatalf("public surface must be exactly %d ops, got %d", len(want), len(Ops))
+	}
+	for i, o := range Ops {
+		if o.Name != want[i] {
+			t.Errorf("op %d: got %q, want %q", i, o.Name, want[i])
+		}
 	}
 }
 
