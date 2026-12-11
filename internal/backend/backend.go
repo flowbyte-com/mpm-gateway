@@ -181,9 +181,13 @@ func (b *Backend) session(ctx context.Context) (*client.Client, uint64, error) {
 	env := sandbox.ChildEnv(b.cfg, "/workspace/home")
 	var argv []string
 	if os.Getenv("MPM_GATEWAY_BACKEND") != "" {
-		// Single outer boundary: launch the sealed backend directly with a
-		// scrubbed environment; no nested user namespaces are needed.
-		argv = []string{b.exec.Path}
+		// Single outer boundary: wrap the sealed backend with this binary's
+		// bounded frame relay so mcp-go never buffers an unbounded line.
+		self, err := os.Executable()
+		if err != nil {
+			return nil, 0, fmt.Errorf("backend: self path: %w", err)
+		}
+		argv = []string{self, "_frameguard", "--max", fmt.Sprint(b.cfg.Limits.MaxResponseBytes), "--", b.exec.Path}
 	} else {
 		var err error
 		argv, err = sandbox.ArgvForExecutable(b.cfg, env, b.exec.Path)

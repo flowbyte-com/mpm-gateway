@@ -210,8 +210,14 @@ func (l *Logger) Record(e Entry) error {
 	if _, err := l.f.Write(append(line, '\n')); err != nil {
 		return fmt.Errorf("audit write: %w", err)
 	}
+	if faultAfterWrite() {
+		return fmt.Errorf("audit write: injected test failure")
+	}
 	if err := l.f.Sync(); err != nil {
 		return fmt.Errorf("audit sync: %w", err)
+	}
+	if faultAfterSync() {
+		return fmt.Errorf("audit sync: injected test failure")
 	}
 	return nil
 }

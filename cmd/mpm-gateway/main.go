@@ -11,13 +11,16 @@
 package main
 
 import (
+	"bufio"
 	"context"
 	"crypto/subtle"
+	"encoding/json"
 	"flag"
 	"fmt"
 	"io"
 	"net/http"
 	"os"
+	"os/exec"
 	"os/signal"
 	"path/filepath"
 	"syscall"
@@ -50,6 +53,8 @@ func main() {
 		cmdTools(flagSet("tools"))
 	case "serve":
 		cmdServe(flagSet("serve"))
+	case "_frameguard":
+		cmdFrameGuard(os.Args[2:])
 	default:
 		fmt.Fprintf(os.Stderr, "unknown command %q\n", os.Args[1])
 		usage()
@@ -221,6 +226,49 @@ func report(checks []check, fail bool) {
 	fmt.Println("RESULT ok")
 }
 
+// cmdFrameGuard is the smallest transport adaptation: it relays a backend
+// stdio stream with a hard per-frame bound before MCP JSON decoding.
+// Internal worker mode; not part of the documented operator CLI.
+func cmdFrameGuard(args []string) {
+	if len(args) < 3 || args[0] != "--max" || args[2] != "--" {
+		fmt.Fprintln(os.Stderr, "frameguard: usage: _frameguard --max N -- <backend> [args...]")
+		os.Exit(2)
+	}
+	max := 0
+	if _, err := fmt.Sscanf(args[1], "%d", &max); err != nil || max <= 0 {
+		fmt.Fprintln(os.Stderr, "frameguard: invalid max")
+		os.Exit(2)
+	}
+	cmd := exec.Command(args[3], args[4:]...)
+	cmd.Env = os.Environ()
+	cmd.Stdin = os.Stdin
+	cmd.Stderr = os.Stderr
+	out, err := cmd.StdoutPipe()
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "frameguard: stdout pipe: %v\n", err)
+		os.Exit(1)
+	}
+	if err := cmd.Start(); err != nil {
+		fmt.Fprintf(os.Stderr, "frameguard: start: %v\n", err)
+		os.Exit(1)
+	}
+	sc := bufio.NewScanner(out)
+	sc.Buffer(make([]byte, 4096), max)
+	for sc.Scan() {
+		fmt.Fprintln(os.Stdout, sc.Text())
+	}
+	if err := sc.Err(); err != nil {
+		fmt.Fprintf(os.Stderr, "frameguard: bounded read failed: %v\n", err)
+		_ = cmd.Process.Kill()
+		_ = cmd.Wait()
+		os.Exit(1)
+	}
+	if err := cmd.Wait(); err != nil {
+		fmt.Fprintf(os.Stderr, "frameguard: backend exit: %v\n", err)
+		os.Exit(1)
+	}
+}
+
 func cmdServe(fs *flag.FlagSet) {
 	explicit := false
 	fs.Visit(func(f *flag.Flag) {
@@ -241,15 +289,31 @@ func cmdServe(fs *flag.FlagSet) {
 		fmt.Fprintln(os.Stderr, "serve refused: worker mode requires trusted launcher token")
 		os.Exit(1)
 	}
-	tokenFile := os.Getenv("MPM_GATEWORKER_TOKEN_FILE")
-	if tokenFile == "" {
-		fmt.Fprintln(os.Stderr, "serve refused: launcher token file missing")
+	proofFile := os.Getenv("MPM_GATEWAY_BOUNDARY_PROOF")
+	if proofFile == "" {
+		fmt.Fprintln(os.Stderr, "serve refused: launcher boundary proof missing")
 		os.Exit(1)
 	}
-	sealedToken, err := os.ReadFile(tokenFile)
-	if err != nil || subtle.ConstantTimeCompare(sealedToken, []byte(os.Getenv("MPM_GATEWAY_WORKER_TOKEN"))) != 1 {
+	proofBytes, err := os.ReadFile(proofFile)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "serve refused: boundary proof unreadable")
+		os.Exit(1)
+	}
+	var proof struct {
+		Token  string            `json:"token"`
+		HostNS map[string]string `json:"host_ns"`
+	}
+	if json.Unmarshal(proofBytes, &proof) != nil ||
+		subtle.ConstantTimeCompare([]byte(proof.Token), []byte(os.Getenv("MPM_GATEWAY_WORKER_TOKEN"))) != 1 {
 		fmt.Fprintln(os.Stderr, "serve refused: worker token mismatch")
 		os.Exit(1)
+	}
+	for kind, hostID := range proof.HostNS {
+		cur, err := os.Readlink("/proc/self/ns/" + kind)
+		if err != nil || cur == hostID {
+			fmt.Fprintf(os.Stderr, "serve refused: %s namespace boundary not established\n", kind)
+			os.Exit(1)
+		}
 	}
 	if os.Getenv("MPM_GATEWAY_BACKEND") == "" {
 		fmt.Fprintln(os.Stderr, "serve refused: launcher-supplied sealed backend required")

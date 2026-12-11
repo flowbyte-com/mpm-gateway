@@ -162,6 +162,12 @@ func (s *Server) handle(op string) server.ToolHandlerFunc {
 				false, start, len(rawArgs), 0, "", err.Error())
 		}
 		res, err := s.be.Call(ctx, call)
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			// Cancellation recognised at any point wins over a late backend
+			// result: no knowledge is delivered.
+			return s.finish(transport, reqID, op, call.Tool, call.Action,
+				audit.CategoryRefused, false, start, len(rawArgs), 0, "", "request cancelled")
+		}
 		if err != nil {
 			return s.finish(transport, reqID, op, call.Tool, call.Action, audit.CategoryBackendUnavailable,
 				false, start, len(rawArgs), 0, "", "backend unavailable: request refused")

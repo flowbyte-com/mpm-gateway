@@ -80,10 +80,16 @@ def main():
     sandbox_cfg["backend"]["db_path"] = "/pilot/src/db/mpm.db"
     sandbox_cfg["audit"]["path"] = "/pilot/audit/gateway.log"
     cfg_fd = sealed_memfd(json.dumps(sandbox_cfg).encode(), "gw-config")
+    # Test-only fault mode passes through; accepted binary ignores it.
+    fault_mode = os.environ.get("MPM_GATEWAY_TEST_AUDIT_FAULT", "")
     worker_token = secrets.token_hex(32)
-    token_fd = sealed_memfd(worker_token.encode(), "gw-worker-token")
+    host_ns = {}
+    for kind in ("mnt", "net", "user"):
+        host_ns[kind] = os.readlink(f"/proc/self/ns/{kind}")
+    proof = json.dumps({"token": worker_token, "host_ns": host_ns})
+    proof_fd = sealed_memfd(proof.encode(), "gw-boundary-proof")
     # fds must survive bwrap exec so /proc/self/fd/N remains resolvable.
-    for fd in (gw_fd, be_fd, cfg_fd, token_fd):
+    for fd in (gw_fd, be_fd, cfg_fd, proof_fd):
         os.set_inheritable(fd, True)
 
     argv = [
@@ -100,12 +106,13 @@ def main():
         "--file", str(be_fd), "/backend",
         "--chmod", "0555", "/backend",
         "--ro-bind-data", str(cfg_fd), "/gateway-config.json",
-        "--ro-bind-data", str(token_fd), "/gateway-worker-token",
+        "--ro-bind-data", str(proof_fd), "/gateway-boundary-proof",
         "--bind", root, "/pilot",
         "--chdir", "/pilot",
         "--tmpfs", "/tmp", "--proc", "/proc", "--dev", "/dev",
         "--setenv", "MPM_GATEWAY_WORKER_TOKEN", worker_token,
-        "--setenv", "MPM_GATEWORKER_TOKEN_FILE", "/gateway-worker-token",
+        "--setenv", "MPM_GATEWAY_TEST_AUDIT_FAULT", fault_mode,
+        "--setenv", "MPM_GATEWAY_BOUNDARY_PROOF", "/gateway-boundary-proof",
         "--setenv", "MPM_GATEWAY_BACKEND", "/backend",
         "--setenv", "HOME", "/pilot",
         "--setenv", "TMPDIR", "/tmp",

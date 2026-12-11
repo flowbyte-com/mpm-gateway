@@ -1,7 +1,7 @@
 {
   "pilot_root": "/home/v/projects/mpm-gateway/pilot-workspace",
   "gateway_binary": "/home/v/projects/mpm-gateway/build/mpm-gateway",
-  "gateway_sha256": "7746877618d73e8850ae22113506daf89f599de8ae2c51be306811172e05d29b",
+  "gateway_sha256": "efddc557607f56dd6fd4ec3fbd3c6e2e7b06a243e97b072ae0efbfbe0c2c1df3",
   "backend_binary": "/home/v/.mpm/current/bin/mpm-mcp",
   "backend_sha256": "9f16bfc9b6fb9c2a873f7ee652494a7bec8c8eb4b4b7b58dc8ee17da1216cc08"
 }
