@@ -163,7 +163,7 @@ func TestMissingIsolatorFailsClosed(t *testing.T) {
 	old := sandbox.Bwrap
 	sandbox.Bwrap = "/nonexistent/bwrap-missing"
 	defer func() { sandbox.Bwrap = old }()
-	cfg := testConfig(t)
+	cfg := portableConfig(t)
 	if _, err := New(cfg); err == nil {
 		t.Error("missing bubblewrap: expected fail-closed refusal")
 	}
