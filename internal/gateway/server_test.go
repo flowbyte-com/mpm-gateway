@@ -37,6 +37,9 @@ type harness struct {
 
 func newHarness(t *testing.T, mutate func(*config.Config)) *harness {
 	t.Helper()
+	if testing.Short() {
+		t.Skip("integration: needs local pinned MPM backend (see INTEGRATION-TESTING.md)")
+	}
 	cfg, err := config.Load(testhelp.PilotConfigPath(t))
 	if err != nil {
 		t.Fatalf("load pilot config: %v", err)

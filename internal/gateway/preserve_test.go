@@ -17,6 +17,11 @@ import (
 var preserveDB string
 
 func TestMain(m *testing.M) {
+	// -short = portable subset: no local pinned backend or seeded workspace
+	// on generic runners. Full suite stays host-dependent by design.
+	if testing.Short() {
+		os.Exit(m.Run())
+	}
 	// Resolve the pilot DB without thetesting.T helper.
 	db := ""
 	if r, err := testhelpRoot(); err == nil {
