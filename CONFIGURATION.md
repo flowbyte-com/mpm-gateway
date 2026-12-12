@@ -160,3 +160,30 @@ selection from a tool argument or MCP metadata; no project ACL; no generic
 HTTP listener; no secondary authoritative database, replica or shadow store.
 No command argument may carry a literal credential; no config, source
 control, log or support export may contain one.
+
+## RCN-003B1-O-R1 clarifications
+
+- `managed.config_path` is the single canonical operator config path. setup
+  writes it; unit, tunnel profile and readiness smoke all use it. An absent,
+  relocated or unreadable canonical config is a hard failure, not a silent
+  default.
+- `credential_ref` is validated as exactly `file:<absolute path>` or
+  `env:<NAME>` by setup, config loading, doctor and start. A bare literal is
+  refused before any file is written and is never displayed.
+- `tunnel.id` must match `tunnel_<32 lowercase hex>` with an optional
+  four-character namespace; newline/control-character injection is refused.
+- `start` revalidates all requirements on every invocation (no reliance on an
+  earlier setup or doctor run). A FAIL exits nonzero before service startup.
+- Live-mode binds refuse symlink components at the database, WAL, SHM, audit
+  and asset paths. A test live-root override is honoured only when the pinned
+  gateway binary is a `managedtest` build; the release build cannot be
+  redirected by a leaked environment variable.
+- `status` reports `unit_active`, `mcp_ready` (bounded retrieval smoke bound to
+  current config and service identity) and `tunnel_connected` (fresh health
+  observation) as distinct values. Unknown values remain null; health URLs are
+  never printed.
+- `serve` requires kernel-observed confinement and launcher ancestry; a
+  caller-created proof file, token or namespace claim cannot activate worker
+  mode. Remaining trust assumption: the local operator and trusted launcher
+  binary are inside the trusted computing base; no resistance to a hostile
+  privileged host administrator is claimed.

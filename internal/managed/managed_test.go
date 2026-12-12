@@ -16,13 +16,14 @@ func setupOptions(t *testing.T) SetupOptions {
 	root := t.TempDir()
 	return SetupOptions{
 		ConfigPath:    filepath.Join(root, "gateway.json"),
+		SandboxConfig: filepath.Join(root, "gateway.json"),
 		Mode:          config.ModeSyntheticPilot,
 		PilotRoot:     root,
 		BackendBinary: "/bin/true", BackendSHA256: "abc",
 		BackendDBPath:  filepath.Join(root, "src/db/mpm.db"),
 		BackendSession: "gw-test",
 		ExposeAllTools: true,
-		TunnelID:       "tunnel_test",
+		TunnelID:       "tunnel_0123456789abcdef0123456789abcdef",
 		TunnelClient:   "/bin/true", TunnelClientSHA: "def",
 		CredentialRef: "file:" + filepath.Join(root, "runtime.key"),
 		ManifestPath:  filepath.Join(root, "manifest.json"),
@@ -60,6 +61,9 @@ func TestSetupWritesSecureConfigWithoutLiteralCredentials(t *testing.T) {
 	}
 	if cfg.Mode != config.ModeSyntheticPilot || !cfg.Backend.ExposeAllTools {
 		t.Fatal("setup did not record mode/tool invariant")
+	}
+	if len(cfg.Operations) != 18 || !strings.Contains(string(raw), `"mpm_search_memories"`) || strings.Contains(string(raw), "omega_search_memories") {
+		t.Fatalf("configured allowlist drifted from the 18-operation policy: %v", cfg.Operations)
 	}
 }
 
@@ -157,7 +161,8 @@ func TestTunnelMCPScrubsCredentials(t *testing.T) {
 	}
 	t.Setenv("OPENAI_TUNNEL_API_KEY", "sk-should-not-cross")
 	t.Setenv("CONTROL_PLANE_API_KEY", "sk-should-not-cross-either")
-	t.Setenv("SAFE_MARKER", "keep-me")
+	t.Setenv("CLOUDFLARED_TOKEN", "sk-should-not-cross-either")
+	t.Setenv("PATH", os.Getenv("PATH"))
 	err := TunnelMCP("cfg.json", "manifest.json", launcher)
 	if err != nil {
 		t.Fatal(err)
@@ -170,8 +175,90 @@ func TestTunnelMCPScrubsCredentials(t *testing.T) {
 	if strings.Contains(s, "sk-should-not-cross") {
 		t.Fatal("credential crossed into launcher environment")
 	}
-	if !strings.Contains(s, "SAFE_MARKER=keep-me") {
+	if !strings.Contains(s, "PATH=") {
 		t.Fatal("safe environment variable was dropped")
+	}
+	if strings.Contains(s, "CLOUDFLARED_TOKEN") {
+		t.Fatal("unrelated environment variable crossed into launcher")
+	}
+}
+
+func TestSetupRefusesBareLiteralCredentialAndInvalidTunnelID(t *testing.T) {
+	o := setupOptions(t)
+	o.CredentialRef = "plaintextLiteralNoEquals123"
+	if err := Setup(o); err == nil {
+		t.Fatal("bare literal credential accepted")
+	}
+	o = setupOptions(t)
+	o.TunnelID = "tunnel-invalid\napi_key: sk-injected"
+	if err := Setup(o); err == nil {
+		t.Fatal("invalid tunnel id accepted")
+	}
+}
+
+func TestPreflightRefusesInvalidStartConfigurations(t *testing.T) {
+	o := setupOptions(t)
+	if err := os.WriteFile(strings.TrimPrefix(o.CredentialRef, "file:"), []byte("key"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := Setup(o); err != nil {
+		t.Fatal(err)
+	}
+	raw, _ := os.ReadFile(o.ConfigPath)
+	var cfg config.Config
+	if err := json.Unmarshal(raw, &cfg); err != nil {
+		t.Fatal(err)
+	}
+	if err := Preflight(&cfg); err == nil {
+		t.Fatal("baseline preflight should fail on deliberately fake digests")
+	}
+}
+
+func TestCanonicalConfigPathIsUsedByUnitAndProfile(t *testing.T) {
+	o := setupOptions(t)
+	if err := os.WriteFile(strings.TrimPrefix(o.CredentialRef, "file:"), []byte("key"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := Setup(o); err != nil {
+		t.Fatal(err)
+	}
+	raw, _ := os.ReadFile(o.ConfigPath)
+	var cfg config.Config
+	_ = json.Unmarshal(raw, &cfg)
+	if !strings.Contains(UnitText(&cfg), o.ConfigPath) {
+		t.Fatal("unit does not reference the canonical config path")
+	}
+	p, err := WriteProfile(&cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	prof, _ := os.ReadFile(p)
+	if !strings.Contains(string(prof), o.ConfigPath) {
+		t.Fatal("profile does not reference the canonical config path")
+	}
+	if !strings.Contains(string(prof), "--launcher") {
+		t.Fatal("profile omits the approved launcher path")
+	}
+}
+
+func TestStatusDoesNotExposeHealthURL(t *testing.T) {
+	dir := t.TempDir()
+	p := filepath.Join(dir, "health-url")
+	if err := os.WriteFile(p, []byte("http://127.0.0.1:1/health?token=sk-secretvalue\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	cfg := &config.Config{Mode: config.ModeSyntheticPilot, Tunnel: config.Tunnel{HealthURLFile: p},
+		Managed: config.Managed{UnitName: "offline.service", RuntimeDir: dir}}
+	st, err := Status(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b, _ := json.Marshal(st)
+	if strings.Contains(string(b), "sk-secretvalue") || strings.Contains(string(b), "health_url_file") {
+		t.Fatalf("status exposed health URL: %s", b)
+	}
+	if _, ok := st["mcp_ready"]; !ok {
+		t.Fatal("readiness state missing")
 	}
 }
 

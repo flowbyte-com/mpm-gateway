@@ -242,3 +242,41 @@ ACCEPTANCE-RESULTS.md.
   allowlist.
 - Synthetic mode never touches `/home/v/.mpm`; live mode is never implicit.
 - Acceptance in synthetic mode grants no live connectivity.
+
+## RCN-003B1-O-R1 remediation (current working tree)
+
+Focused corrections to the independently reviewed head `29542b3`:
+
+- Synthetic launcher now derives its disposable root from the trusted manifest;
+  the authoritative-root restriction applies only to authorised-live mode.
+  The supported `scripts/launch-sandbox.py` path is exercised end-to-end.
+- `_tunnel-run` has no application-level lifetime deadline; it remains running
+  until signalled or terminated by its service supervisor. Startup/readiness
+  bounds remain in `doctor`/`start` only.
+- Credential references accept only `file:`/`env:` forms everywhere (setup,
+  config validation, doctor, start and internal entry points). Literal values
+  are refused and never echoed.
+- `start` calls one authoritative preflight gate before any service side
+  effect: executable digests, `MPM_EXPOSE_ALL_TOOLS`, credential reference and
+  availability, tunnel ID, mode, workspace/DB identity, manifest/launcher,
+  config path and audit configuration. A failed check exits nonzero.
+- One canonical config path (`managed.config_path`) is used by setup, unit,
+  tunnel profile and readiness smoke; no service verb depends on an unwritten
+  `<runtime-dir>/gateway.json`.
+- Management verbs use an instance lock and systemd `MainPID` for service
+  identity; concurrent starts cannot initiate duplicate transitions.
+- `status` distinguishes process liveness, MCP retrieval readiness bound to the
+  current config/service state, and observed remote tunnel health. It never
+  prints health URLs or credential-bearing values.
+- `serve` refuses caller-supplied proof: confinement is established from kernel
+  namespaces, launcher ancestry, no-new-privileges and a read-only launcher
+  mount, not from environment-declared namespace IDs. The documented trusted
+  local operator and same-UID launcher assumptions remain.
+- Related fixes: strict tunnel-ID/YAML validation, approved launcher path in
+  the profile, narrow child/smoke environments, redacted tunnel output,
+  descendant cleanup, symlink refusal at DB/WAL/SHM binds, pointer record-ID
+  validation and a checksum manifest with no self-entry.
+
+These changes do not merge, release, install, activate a tunnel or connect to
+production data. Joint Alpha CLI integration and production transition remain
+separate gates.

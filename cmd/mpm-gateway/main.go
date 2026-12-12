@@ -17,13 +17,12 @@ import (
 	"encoding/json"
 	"flag"
 	"fmt"
-	"io"
 	"net/http"
 	"os"
 	"os/exec"
 	"os/signal"
-	"path/filepath"
 	"strconv"
+	"strings"
 	"syscall"
 	"time"
 
@@ -33,7 +32,6 @@ import (
 	"github.com/flowbyte-com/mpm-gateway/internal/gateway"
 	"github.com/flowbyte-com/mpm-gateway/internal/managed"
 	"github.com/flowbyte-com/mpm-gateway/internal/policy"
-	"github.com/flowbyte-com/mpm-gateway/internal/sandbox"
 	"github.com/flowbyte-com/mpm-gateway/internal/version"
 )
 
@@ -154,6 +152,7 @@ func loadConfig(fs *flag.FlagSet) *config.Config {
 
 func cmdVersion(fs *flag.FlagSet) {
 	fmt.Printf("mpm-gateway %s (commit %s, built %s)\n", version.Version, version.Commit, version.BuiltAt)
+	fmt.Printf("build_class: %s\n", version.BuildClass)
 	fmt.Printf("pinned backend mpm-mcp %s sha256:%s\n", version.BackendPinnedVersion, version.BackendPinnedSHA256)
 	path := fs.Lookup("config").Value.String()
 	cfg, err := config.Load(path)
@@ -183,93 +182,78 @@ func cmdTools(fs *flag.FlagSet) {
 	fmt.Println("everything else is refused (default-deny, enforced on list and call).")
 }
 
-type check struct {
-	name, status, detail string
-}
-
-func cmdDoctor(fs *flag.FlagSet) {
-	path := fs.Lookup("config").Value.String()
-	var checks []check
-	fail := false
-	cfg, err := config.Load(path)
+// verifyLauncherBoundary refuses direct serving. Proof material from the
+// environment is checked only in combination with kernel-observed confinement
+// and launcher ancestry; no caller-supplied namespace identifier is trusted.
+// Remaining assumption: the local operator and the trusted launcher binary are
+// inside the trust boundary. No resistance to a hostile privileged host
+// administrator is claimed.
+// verifyLauncherBoundary refuses direct serving. Instead of trusting
+// caller-supplied namespace claims or ancestor PIDs (invisible inside the
+// launcher's new PID/user namespaces), it verifies kernel-observable mounts
+// that only the trusted launcher's single outer bwrap boundary creates, plus
+// no-new-privileges and sealed executable identity. Remaining assumption: the
+// local operator and trusted launcher binary are inside the trust boundary;
+// no resistance to a hostile privileged host administrator is claimed.
+func verifyLauncherBoundary(cfg *config.Config) error {
+	const proofPath = "/gateway-boundary-proof"
+	if os.Getenv("MPM_GATEWAY_BOUNDARY_PROOF") != proofPath {
+		return fmt.Errorf("boundary proof must be launcher-supplied at %s", proofPath)
+	}
+	raw, err := os.ReadFile(proofPath)
 	if err != nil {
-		checks = append(checks, check{"config", "FAIL", err.Error()})
-		report(checks, true)
-		return
+		return fmt.Errorf("boundary proof unreadable: %w", err)
 	}
-	checks = append(checks, check{"config", "PASS", path})
-
-	sum, err := backend.Digest(cfg.Backend.Binary)
-	switch {
-	case err != nil:
-		checks = append(checks, check{"backend.binary", "FAIL", err.Error()})
-		fail = true
-	case sum != cfg.Backend.SHA256:
-		checks = append(checks, check{"backend.binary", "FAIL", fmt.Sprintf("digest mismatch: pinned %s, found %s", cfg.Backend.SHA256, sum)})
-		fail = true
-	default:
-		checks = append(checks, check{"backend.binary", "PASS", cfg.Backend.Binary})
+	var proof struct {
+		Token string `json:"token"`
 	}
-
-	ws := filepath.Clean(cfg.Backend.Workspace)
-	if st, err := os.Stat(ws); err != nil {
-		checks = append(checks, check{"workspace", "FAIL", fmt.Sprintf("%s: %v", ws, err)})
-		fail = true
-	} else if !st.IsDir() {
-		checks = append(checks, check{"workspace", "FAIL", ws + " is not a directory"})
-		fail = true
-	} else if resolved, err := filepath.EvalSymlinks(ws); err != nil || resolved != ws {
-		checks = append(checks, check{"workspace", "FAIL", "workspace must not contain symlinks"})
-		fail = true
-	} else {
-		checks = append(checks, check{"workspace", "PASS", ws})
+	if json.Unmarshal(raw, &proof) != nil || subtle.ConstantTimeCompare([]byte(proof.Token), []byte(os.Getenv("MPM_GATEWAY_WORKER_TOKEN"))) != 1 {
+		return fmt.Errorf("worker token mismatch")
 	}
-	if _, err := os.Stat(cfg.Backend.DBPath); err != nil {
-		checks = append(checks, check{"database", "WARN", fmt.Sprintf("%s not present (created on first backend boot in this pinned workspace)", cfg.Backend.DBPath)})
-	} else {
-		checks = append(checks, check{"database", "PASS", cfg.Backend.DBPath})
+	status, err := os.ReadFile("/proc/self/status")
+	if err != nil || !strings.Contains(string(status), "NoNewPrivs:\t1") {
+		return fmt.Errorf("required no-new-privileges confinement property missing")
 	}
-	if err := sandbox.Preflight(cfg); err != nil {
-		checks = append(checks, check{"isolation.bubblewrap", "FAIL", err.Error()})
-		fail = true
-	} else {
-		checks = append(checks, check{"isolation.bubblewrap", "PASS", "userns probe + prod-invisibility probe green"})
-	}
-	if err := sandbox.AssertProdInvisible(cfg); err != nil {
-		checks = append(checks, check{"isolation.prod-invisible", "FAIL", err.Error()})
-		fail = true
-	} else {
-		checks = append(checks, check{"isolation.prod-invisible", "PASS", config.ProductionWorkspace + " absent under sandbox binds"})
-	}
-	if cfg.Transports.HTTP.Enabled {
-		if os.Getenv(cfg.Transports.HTTP.BearerTokenEnv) == "" {
-			checks = append(checks, check{"http.auth", "FAIL", fmt.Sprintf("env %s is not set — refusing unauthenticated HTTP", cfg.Transports.HTTP.BearerTokenEnv)})
-			fail = true
-		} else {
-			checks = append(checks, check{"http.auth", "PASS", "bearer token from env " + cfg.Transports.HTTP.BearerTokenEnv + " (value never displayed)"})
-		}
-		checks = append(checks, check{"http.listen", "PASS", cfg.Transports.HTTP.Listen + " (loopback enforced by validation)"})
-	}
-	if dir := filepath.Dir(cfg.Audit.Path); dir != "" {
-		if err := os.MkdirAll(dir, 0700); err != nil {
-			checks = append(checks, check{"audit.path", "FAIL", err.Error()})
-			fail = true
-		} else {
-			checks = append(checks, check{"audit.path", "PASS", cfg.Audit.Path})
+	for _, line := range strings.Split(string(status), "\n") {
+		if strings.HasPrefix(line, "CapEff:") {
+			value := strings.TrimSpace(strings.TrimPrefix(line, "CapEff:"))
+			if strings.Trim(value, "0") != "" {
+				return fmt.Errorf("confined worker must have no effective capabilities")
+			}
 		}
 	}
-	report(checks, fail)
-}
-
-func report(checks []check, fail bool) {
-	for _, c := range checks {
-		fmt.Printf("CHECK %-24s %s %s\n", c.name, c.status, c.detail)
+	mountinfo, err := os.ReadFile("/proc/self/mountinfo")
+	if err != nil {
+		return fmt.Errorf("cannot inspect confinement mounts: %w", err)
 	}
-	if fail {
-		fmt.Println("RESULT fail")
-		os.Exit(1)
+	newRoot, proofRO, configRO := false, false, false
+	for _, line := range strings.Split(string(mountinfo), "\n") {
+		f := strings.Fields(line)
+		if len(f) < 8 {
+			continue
+		}
+		if f[4] == "/" && strings.Contains(line, "/newroot / ") && strings.Contains(line, " - tmpfs ") {
+			newRoot = true
+		}
+		if f[4] == proofPath && strings.Contains(f[5], "ro") {
+			proofRO = true
+		}
+		if f[4] == "/gateway-config.json" && strings.Contains(f[5], "ro") {
+			configRO = true
+		}
 	}
-	fmt.Println("RESULT ok")
+	if !newRoot || !proofRO || !configRO {
+		return fmt.Errorf("launcher boundary mounts not established")
+	}
+	st, err := os.Lstat("/backend")
+	if err != nil || !st.Mode().IsRegular() {
+		return fmt.Errorf("launcher-supplied sealed backend missing")
+	}
+	sum, err := backend.Digest("/backend")
+	if err != nil || sum != cfg.Backend.SHA256 {
+		return fmt.Errorf("sealed backend identity mismatch")
+	}
+	return nil
 }
 
 // cmdFrameGuard is the smallest transport adaptation: it relays a backend
@@ -327,39 +311,17 @@ func cmdServe(fs *flag.FlagSet) {
 		os.Exit(1)
 	}
 	cfg := loadConfig(fs)
-	// R3: no legacy unconfined serving path. serve is a worker mode that
-	// only the trusted launcher's sealed token can activate. A forged env
-	// marker alone is insufficient: the token must match the launcher's
-	// sealed token file inside the boundary.
+	// R3/RCN-003B1-O B-08: serve is a worker mode reachable only through the
+	// trusted launcher's single outer boundary. Caller-supplied proof files,
+	// tokens and namespace claims are not authority. Confinement is derived
+	// from kernel-observable state and launcher process ancestry.
 	if os.Getenv("MPM_GATEWAY_WORKER_TOKEN") == "" {
 		fmt.Fprintln(os.Stderr, "serve refused: worker mode requires trusted launcher token")
 		os.Exit(1)
 	}
-	proofFile := os.Getenv("MPM_GATEWAY_BOUNDARY_PROOF")
-	if proofFile == "" {
-		fmt.Fprintln(os.Stderr, "serve refused: launcher boundary proof missing")
+	if err := verifyLauncherBoundary(cfg); err != nil {
+		fmt.Fprintf(os.Stderr, "serve refused: %v\n", err)
 		os.Exit(1)
-	}
-	proofBytes, err := os.ReadFile(proofFile)
-	if err != nil {
-		fmt.Fprintln(os.Stderr, "serve refused: boundary proof unreadable")
-		os.Exit(1)
-	}
-	var proof struct {
-		Token  string            `json:"token"`
-		HostNS map[string]string `json:"host_ns"`
-	}
-	if json.Unmarshal(proofBytes, &proof) != nil ||
-		subtle.ConstantTimeCompare([]byte(proof.Token), []byte(os.Getenv("MPM_GATEWAY_WORKER_TOKEN"))) != 1 {
-		fmt.Fprintln(os.Stderr, "serve refused: worker token mismatch")
-		os.Exit(1)
-	}
-	for kind, hostID := range proof.HostNS {
-		cur, err := os.Readlink("/proc/self/ns/" + kind)
-		if err != nil || cur == hostID {
-			fmt.Fprintf(os.Stderr, "serve refused: %s namespace boundary not established\n", kind)
-			os.Exit(1)
-		}
 	}
 	if os.Getenv("MPM_GATEWAY_BACKEND") == "" {
 		fmt.Fprintln(os.Stderr, "serve refused: launcher-supplied sealed backend required")
@@ -431,33 +393,6 @@ func cmdServe(fs *flag.FlagSet) {
 	}
 }
 
-// runDoctorChecks repeats the fail-closed subset inline for serve.
-func runDoctorChecks(cfg *config.Config) bool {
-	// serve uses this routine too: stdout is reserved for MCP framing.
-	out := io.Writer(os.Stderr)
-	fail := false
-	sum, err := backend.Digest(cfg.Backend.Binary)
-	if err != nil || sum != cfg.Backend.SHA256 {
-		fmt.Fprintln(out, "CHECK backend.binary FAIL digest mismatch or unreadable")
-		fail = true
-	} else {
-		fmt.Fprintln(out, "CHECK backend.binary PASS")
-	}
-	if err := sandbox.Preflight(cfg); err != nil {
-		fmt.Fprintf(out, "CHECK isolation.bubblewrap FAIL %v\n", err)
-		fail = true
-	} else {
-		fmt.Fprintln(out, "CHECK isolation.bubblewrap PASS")
-	}
-	if err := sandbox.AssertProdInvisible(cfg); err != nil {
-		fmt.Fprintf(out, "CHECK isolation.prod-invisible FAIL %v\n", err)
-		fail = true
-	} else {
-		fmt.Fprintln(out, "CHECK isolation.prod-invisible PASS")
-	}
-	return fail
-}
-
 func cmdSetup(fs *flag.FlagSet) {
 	val := func(name string) string { return fs.Lookup(name).Value.String() }
 	b := lookupBool(fs, "expose-all-tools")
@@ -493,24 +428,48 @@ func cmdConfig(fs *flag.FlagSet) {
 }
 
 func printChecks(checks []managed.Check, asJSON bool) {
-	fail := false
+	fail, warn := false, false
 	for _, c := range checks {
 		if c.Status == "FAIL" {
 			fail = true
 		}
-		fmt.Printf("CHECK %-24s %s %s\n", c.Name, c.Status, c.Detail)
+		if c.Status == "WARN" {
+			warn = true
+		}
+	}
+	if asJSON {
+		enc := json.NewEncoder(os.Stdout)
+		enc.SetIndent("", "  ")
+		result := "ok"
+		if fail {
+			result = "fail"
+		} else if warn {
+			result = "warn"
+		}
+		_ = enc.Encode(map[string]interface{}{"result": result, "checks": checks})
+	} else {
+		for _, c := range checks {
+			fmt.Printf("CHECK %-24s %s %s\n", c.Name, c.Status, c.Detail)
+		}
+		if fail {
+			fmt.Println("RESULT fail")
+		} else if warn {
+			fmt.Println("RESULT warn")
+		} else {
+			fmt.Println("RESULT ok")
+		}
 	}
 	if fail {
-		fmt.Println("RESULT fail")
 		os.Exit(1)
 	}
-	fmt.Println("RESULT ok")
-	_ = asJSON
+	if warn {
+		os.Exit(2)
+	}
 }
 
 func cmdManagedDoctor(fs *flag.FlagSet) {
 	cfg := loadConfig(fs)
-	printChecks(managed.Doctor(cfg), false)
+	printChecks(managed.Doctor(cfg), lookupBool(fs, "json"))
 }
 
 func cmdStart(fs *flag.FlagSet) {

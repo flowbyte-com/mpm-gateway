@@ -12,6 +12,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 )
 
@@ -73,6 +74,7 @@ type Managed struct {
 	UnitName     string `json:"unit_name"`
 	RuntimeDir   string `json:"runtime_dir"`
 	LogPath      string `json:"log_path"`
+	ConfigPath   string `json:"config_path,omitempty"`
 	ManifestPath string `json:"manifest_path,omitempty"`
 	LauncherPath string `json:"launcher_path,omitempty"`
 	ServiceSec   int    `json:"service_timeout_sec"`
@@ -140,6 +142,61 @@ func Load(path string) (*Config, error) {
 // production root.
 func allowedLiveRoot() string { return liveRootDefault() }
 
+var (
+	tunnelIDPattern = regexp.MustCompile(`^tunnel_([a-z0-9]{4}_)?[a-z0-9]{32}$`)
+	envNamePattern  = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
+)
+
+// ValidateCredentialRef accepts only explicit reference forms. A bare literal
+// is never a valid credential reference, whatever its prefix or characters.
+func ValidateCredentialRef(ref string) error {
+	switch {
+	case strings.HasPrefix(ref, "file:"):
+		p := strings.TrimPrefix(ref, "file:")
+		if p == "" || !filepath.IsAbs(p) {
+			return fmt.Errorf("config: file: credential reference requires an absolute path")
+		}
+	case strings.HasPrefix(ref, "env:"):
+		name := strings.TrimPrefix(ref, "env:")
+		if !envNamePattern.MatchString(name) {
+			return fmt.Errorf("config: invalid env: credential reference name")
+		}
+	default:
+		return fmt.Errorf("config: credential_ref must be a file: or env: reference (no literals)")
+	}
+	return nil
+}
+
+// ValidateTunnelID enforces the official tunnel identifier grammar and blocks
+// YAML injection through newlines or control characters.
+func ValidateTunnelID(id string) error {
+	if !tunnelIDPattern.MatchString(id) {
+		return fmt.Errorf("config: tunnel id must be tunnel_<32 lowercase hex> with optional 4-character namespace")
+	}
+	return nil
+}
+
+// noSymlinkComponents refuses any symlink in path between stop and path. It is
+// used for every file bind that can select authoritative data or audit output.
+func noSymlinkComponents(path, stop string) error {
+	p := filepath.Clean(path)
+	root := filepath.Clean(stop)
+	for {
+		st, err := os.Lstat(p)
+		if err == nil && st.Mode()&os.ModeSymlink != 0 {
+			return fmt.Errorf("config: %s must not be a symlink", p)
+		}
+		if p == root || p == "/" || p == "." {
+			return nil
+		}
+		parent := filepath.Dir(p)
+		if parent == p {
+			return nil
+		}
+		p = parent
+	}
+}
+
 // Validate fails closed on anything that could select the wrong data,
 // open the wrong listener, run without a boundary, or mix up modes.
 func (c *Config) Validate() error {
@@ -191,6 +248,17 @@ func (c *Config) Validate() error {
 	wantDB := filepath.Join(root, "src", "db", "mpm.db")
 	if c.Backend.DBPath != wantDB {
 		return fmt.Errorf("config: db_path must equal the authoritative database %s (got %s)", wantDB, c.Backend.DBPath)
+	}
+	if err := noSymlinkComponents(c.Backend.DBPath, root); err != nil {
+		return err
+	}
+	for _, suffix := range []string{"-wal", "-shm"} {
+		sidecar := c.Backend.DBPath + suffix
+		if _, err := os.Lstat(sidecar); err == nil {
+			if err := noSymlinkComponents(sidecar, root); err != nil {
+				return err
+			}
+		}
 	}
 	auditPath, err := filepath.Abs(c.Audit.Path)
 	if err != nil {
@@ -246,6 +314,30 @@ func (c *Config) Validate() error {
 			}
 			if c.Managed.UnitName == "" || c.Managed.RuntimeDir == "" || c.Managed.LogPath == "" {
 				return fmt.Errorf("config: live mode requires managed unit, runtime dir and log path")
+			}
+		}
+	}
+
+	// These checks apply to every operator-facing (non-worker) configuration,
+	// independent of mode. The trusted launcher strips tunnel/managed fields
+	// from the confined worker config, so an empty tunnel is not an error there.
+	if os.Getenv("MPM_GATEWAY_WORKER_TOKEN") == "" {
+		if c.Tunnel.ID != "" {
+			if err := ValidateTunnelID(c.Tunnel.ID); err != nil {
+				return err
+			}
+		}
+		if c.Tunnel.CredentialRef != "" {
+			if err := ValidateCredentialRef(c.Tunnel.CredentialRef); err != nil {
+				return err
+			}
+		}
+		if c.Managed.UnitName != "" {
+			if c.Managed.ConfigPath == "" || !filepath.IsAbs(c.Managed.ConfigPath) {
+				return fmt.Errorf("config: managed.config_path must be an absolute canonical path")
+			}
+			if _, err := os.Stat(c.Managed.ConfigPath); err != nil {
+				return fmt.Errorf("config: canonical config %s is not readable: %w", c.Managed.ConfigPath, err)
 			}
 		}
 	}

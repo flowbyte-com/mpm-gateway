@@ -55,7 +55,10 @@ func queryProps() map[string]interface{} {
 	}
 }
 
-var idPattern = regexp.MustCompile(`^[A-Za-z0-9_-]{1,128}$`)
+var (
+	idPattern       = regexp.MustCompile(`^[A-Za-z0-9_-]{1,128}$`)
+	recordIDPattern = regexp.MustCompile(`^[A-Za-z0-9_-]{1,128}$`)
+)
 
 // Ops is the complete approved B1 surface. No writes, no passthrough, no
 // correspondence or skill-authoring mutation is present.
@@ -350,10 +353,14 @@ func ValidateAndTranslate(op string, args map[string]interface{}, cfg *config.Co
 			return BackendCall{}, err
 		}
 		uri, _ := a["uri"].(string)
-		if !strings.HasPrefix(uri, "mpm://memory/") && !strings.HasPrefix(uri, "mpm://work/") &&
-			!strings.HasPrefix(uri, "mpm://lesson/") && !strings.HasPrefix(uri, "mpm://theory/") &&
-			!strings.HasPrefix(uri, "mpm://blob/") {
-			return BackendCall{}, fmt.Errorf("uri must be an allowlisted mpm:// pointer")
+		parts := strings.Split(strings.TrimPrefix(uri, "mpm://"), "/")
+		kind := ""
+		if strings.HasPrefix(uri, "mpm://") && len(parts) == 2 {
+			kind = parts[0]
+		}
+		allowedKind := kind == "memory" || kind == "work" || kind == "lesson" || kind == "theory" || kind == "blob"
+		if !allowedKind || !recordIDPattern.MatchString(parts[1]) {
+			return BackendCall{}, fmt.Errorf("uri must be an allowlisted mpm:// pointer with a valid record id")
 		}
 		maxBytes := 32768
 		if v, ok := a["max_bytes"]; ok && v != nil {

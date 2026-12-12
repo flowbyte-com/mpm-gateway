@@ -41,6 +41,15 @@ def sealed_memfd(data: bytes, label: str):
 def digest(data): return hashlib.sha256(data).hexdigest()
 
 
+def gateway_build_class(path):
+    out = subprocess.check_output([path, "version"], text=True,
+                                  stderr=subprocess.DEVNULL)
+    for line in out.splitlines():
+        if line.startswith("build_class:"):
+            return line.split(":", 1)[1].strip()
+    return "unknown"
+
+
 def verified_bytes(path, expected, label):
     st = os.lstat(path)
     if not os.path.isfile(path) or os.path.islink(path):
@@ -66,12 +75,25 @@ def main():
     if mode not in ("synthetic_pilot", "authorised_live"):
         raise SystemExit("mode must be synthetic_pilot or authorised_live")
     root = os.path.realpath(man["pilot_root"])
-    allowed_root = os.environ.get("MPM_GATEWAY_TEST_LIVE_ROOT") if mode == "authorised_live" else None
-    expected_root = allowed_root or LIVE_ROOT
-    if not os.path.isdir(root) or root != expected_root:
-        raise SystemExit("pilot_root invalid for selected mode")
-    if mode == "synthetic_pilot" and root == LIVE_ROOT:
-        raise SystemExit("synthetic mode cannot use the live workspace")
+    if not os.path.isdir(root):
+        raise SystemExit("pilot_root is not a directory")
+    if mode == "synthetic_pilot":
+        # Synthetic mode derives its disposable root from the trusted manifest;
+        # only the live-root restriction is reserved for authorised-live mode.
+        if root == LIVE_ROOT or os.path.commonpath([root, LIVE_ROOT]) == LIVE_ROOT:
+            raise SystemExit("synthetic mode cannot use the live workspace")
+    else:
+        override = os.environ.get("MPM_GATEWAY_TEST_LIVE_ROOT")
+        expected_root = LIVE_ROOT
+        if override:
+            # A fixture override is honoured only when the pinned gateway
+            # binary is itself a managedtest build. The ordinary release
+            # binary cannot be redirected by a leaked environment variable.
+            if gateway_build_class(man["gateway_binary"]) != "managedtest":
+                raise SystemExit("live-root override requires a managedtest gateway binary")
+            expected_root = os.path.realpath(override)
+        if root != expected_root:
+            raise SystemExit("pilot_root invalid for selected mode")
     for key, want in [("workspace", root), ("pilot_root", root),
                       ("db_path", os.path.join(root, "src/db/mpm.db"))]:
         if cfg["backend"].get(key) != want:
@@ -138,17 +160,28 @@ def main():
         # assets actually opened by allowlisted operations.
         argv += ["--tmpfs", "/pilot", "--dir", "/pilot/src", "--dir", "/pilot/src/db"]
         db = os.path.join(root, "src", "db", "mpm.db")
-        for host, dest in (
-            (db, "/pilot/src/db/mpm.db"),
-            (db + "-wal", "/pilot/src/db/mpm.db-wal"),
-            (db + "-shm", "/pilot/src/db/mpm.db-shm"),
+        def require_no_symlink(host, label, required=False):
+            if os.path.islink(host):
+                raise SystemExit(f"{label}: symlink sources are refused: {host}")
+            if required and not os.path.isfile(host):
+                raise SystemExit(f"{label}: required regular file missing: {host}")
+
+        for host, dest, needed in (
+            (db, "/pilot/src/db/mpm.db", True),
+            (db + "-wal", "/pilot/src/db/mpm.db-wal", False),
+            (db + "-shm", "/pilot/src/db/mpm.db-shm", False),
         ):
-            if os.path.exists(host):
+            if os.path.lexists(host):
+                require_no_symlink(host, "database", needed)
                 argv += ["--bind", host, dest]
+            elif needed:
+                raise SystemExit("database: required regular file missing")
         for asset in ("mpm_config.json", "toxicphrases.txt"):
             host = os.path.join(root, asset)
-            if os.path.exists(host):
+            if os.path.lexists(host):
+                require_no_symlink(host, "asset")
                 argv += ["--ro-bind", host, "/pilot/" + asset]
+        require_no_symlink(audit, "audit log", True)
         argv += ["--dir", "/audit", "--bind", audit, "/audit/gateway.log"]
     argv += [
         "--chdir", "/pilot",

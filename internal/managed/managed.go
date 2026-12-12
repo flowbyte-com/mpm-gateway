@@ -13,10 +13,14 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"net/http"
+	"net/url"
 	"os"
 	"os/exec"
+	"os/signal"
 	"path/filepath"
 	"regexp"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
@@ -26,6 +30,7 @@ import (
 
 	"github.com/flowbyte-com/mpm-gateway/internal/backend"
 	"github.com/flowbyte-com/mpm-gateway/internal/config"
+	"github.com/flowbyte-com/mpm-gateway/internal/policy"
 )
 
 // SetupOptions carries the operator-supplied inputs for `setup`.
@@ -52,13 +57,29 @@ type SetupOptions struct {
 	AuditRoot       string
 }
 
+// allowedOperationNames derives the configured allowlist from the single
+// authoritative policy table so setup and the gateway cannot drift apart.
+func allowedOperationNames() []string {
+	names := make([]string, 0, len(policy.Ops))
+	for _, op := range policy.Ops {
+		names = append(names, op.Name)
+	}
+	return names
+}
+
 // Setup writes a strict 0600 configuration. It never writes credential values.
 func Setup(o SetupOptions) error {
-	if o.ConfigPath == "" || !filepath.IsAbs(o.ConfigPath) {
+	p, err := filepath.Abs(o.ConfigPath)
+	if err != nil || o.ConfigPath == "" {
 		return fmt.Errorf("setup: absolute --config required")
 	}
-	if strings.Contains(o.CredentialRef, "sk-") || strings.Contains(o.CredentialRef, "=") && !strings.HasPrefix(o.CredentialRef, "env:") && !strings.HasPrefix(o.CredentialRef, "file:") {
-		return fmt.Errorf("setup: credential_ref must be a file: or env: reference, not a literal")
+	if err := config.ValidateCredentialRef(o.CredentialRef); err != nil {
+		return fmt.Errorf("setup: %w", err)
+	}
+	if o.TunnelID != "" {
+		if err := config.ValidateTunnelID(o.TunnelID); err != nil {
+			return fmt.Errorf("setup: %w", err)
+		}
 	}
 	if o.Mode != config.ModeSyntheticPilot && o.Mode != config.ModeAuthorisedLive {
 		return fmt.Errorf("setup: mode must be %s or %s", config.ModeSyntheticPilot, config.ModeAuthorisedLive)
@@ -78,16 +99,9 @@ func Setup(o SetupOptions) error {
 		Identity: config.Identity{AgentID: "omega", ProjectID: "cpj-f2fe1ca0fc4475d6", Address: "omega"},
 		Managed: config.Managed{
 			UnitName: o.UnitName, RuntimeDir: o.RuntimeDir, LogPath: o.LogPath,
-			ManifestPath: o.ManifestPath, LauncherPath: o.LauncherPath, ServiceSec: 30,
+			ConfigPath: p, ManifestPath: o.ManifestPath, LauncherPath: o.LauncherPath, ServiceSec: 30,
 		},
-		Operations: []string{
-			"omega_get_context", "omega_search_memories", "omega_get_memory",
-			"omega_search_decisions", "omega_get_decision", "omega_search_lessons",
-			"omega_list_theories", "omega_get_theory", "omega_list_evidence",
-			"omega_search_references", "omega_get_reference", "omega_list_work",
-			"omega_get_work", "omega_assignment_inbox", "omega_assignment_show",
-			"omega_handoff_list", "omega_handoff_read", "omega_resolve_pointer",
-		},
+		Operations: allowedOperationNames(),
 		Transports: config.Transports{Stdio: config.Stdio{Enabled: true}, HTTP: config.HTTP{Enabled: false}},
 		Limits: config.Limits{
 			MaxQueryChars: 300, DefaultLimit: 10, MaxLimit: 25,
@@ -104,13 +118,13 @@ func Setup(o SetupOptions) error {
 	if err != nil {
 		return err
 	}
-	if err := os.MkdirAll(filepath.Dir(o.ConfigPath), 0700); err != nil {
+	if err := os.MkdirAll(filepath.Dir(p), 0700); err != nil {
 		return err
 	}
-	if err := os.WriteFile(o.ConfigPath, append(raw, '\n'), 0600); err != nil {
+	if err := os.WriteFile(p, append(raw, '\n'), 0600); err != nil {
 		return err
 	}
-	return os.Chmod(o.ConfigPath, 0600)
+	return os.Chmod(p, 0600)
 }
 
 // View returns a sanitised configuration view: references only, never values.
@@ -134,6 +148,7 @@ func View(cfg *config.Config) map[string]interface{} {
 		"operations": cfg.Operations,
 		"audit":      map[string]interface{}{"path": cfg.Audit.Path, "root": cfg.Audit.Root},
 		"isolation":  cfg.Isolation.Backend,
+		"config":     configPathOf(cfg),
 	}
 }
 
@@ -144,8 +159,8 @@ type Check struct {
 	Detail string `json:"detail"`
 }
 
-// Doctor verifies configuration identity and operational invariants. It never
-// prints or logs credential values.
+// Doctor is the single authoritative preflight check set. It never prints or
+// logs credential values.
 func Doctor(cfg *config.Config) []Check {
 	out := []Check{}
 	add := func(n, s, d string) { out = append(out, Check{n, s, d}) }
@@ -154,6 +169,13 @@ func Doctor(cfg *config.Config) []Check {
 		return out
 	}
 	add("mode", "PASS", cfg.Mode)
+	if cfg.Managed.ConfigPath == "" || !filepath.IsAbs(cfg.Managed.ConfigPath) {
+		add("config.canonical_path", "FAIL", "managed.config_path must be absolute")
+	} else if _, cerr := config.Load(cfg.Managed.ConfigPath); cerr != nil {
+		add("config.canonical_path", "FAIL", fmt.Sprintf("canonical config does not parse: %v", cerr))
+	} else {
+		add("config.canonical_path", "PASS", cfg.Managed.ConfigPath)
+	}
 	if cfg.Backend.ExposeAllTools {
 		add("backend.tool_exposure", "PASS", "MPM_EXPOSE_ALL_TOOLS required invariant enabled")
 	} else {
@@ -173,29 +195,86 @@ func Doctor(cfg *config.Config) []Check {
 			add("tunnel_client.digest", "PASS", "pinned tunnel-client digest matches")
 		}
 	}
-	if strings.HasPrefix(cfg.Tunnel.CredentialRef, "file:") {
+	if cfg.Tunnel.ID != "" {
+		if err := config.ValidateTunnelID(cfg.Tunnel.ID); err != nil {
+			add("tunnel.id", "FAIL", err.Error())
+		} else {
+			add("tunnel.id", "PASS", "tunnel identifier format valid")
+		}
+	}
+	if err := config.ValidateCredentialRef(cfg.Tunnel.CredentialRef); err != nil {
+		add("credential_ref", "FAIL", err.Error())
+	} else if strings.HasPrefix(cfg.Tunnel.CredentialRef, "file:") {
 		p := strings.TrimPrefix(cfg.Tunnel.CredentialRef, "file:")
-		if st, err := os.Stat(p); err != nil || st.Mode().Perm()&0077 != 0 {
-			add("credential_ref", "FAIL", "file reference missing or group/world accessible")
+		if st, err := os.Stat(p); err != nil {
+			add("credential_ref", "FAIL", "file reference missing")
+		} else if st.Mode().Perm()&0077 != 0 {
+			add("credential_ref", "FAIL", "credential file must be private (0600)")
 		} else {
 			add("credential_ref", "PASS", "0600 private credential file")
 		}
-	} else if strings.HasPrefix(cfg.Tunnel.CredentialRef, "env:") {
-		add("credential_ref", "PASS", "environment reference")
+	} else if _, err := credential(cfg); err != nil {
+		add("credential_ref", "FAIL", "environment credential reference is not available")
 	} else {
-		add("credential_ref", "FAIL", "credential_ref must be file: or env:")
+		add("credential_ref", "PASS", "environment reference available")
 	}
 	if cfg.Managed.UnitName == "" {
 		add("service.unit", "FAIL", "unit name required")
 	} else {
 		add("service.unit", "PASS", cfg.Managed.UnitName)
 	}
+	if cfg.Managed.RuntimeDir == "" || cfg.Managed.LogPath == "" {
+		add("service.runtime", "FAIL", "runtime dir and log path required")
+	} else {
+		add("service.runtime", "PASS", "runtime dir and log path configured")
+	}
+	if cfg.Managed.ManifestPath == "" {
+		add("manifest", "FAIL", "launcher manifest required")
+	} else if st, err := os.Stat(cfg.Managed.ManifestPath); err != nil || !st.Mode().IsRegular() {
+		add("manifest", "FAIL", "manifest missing or not a regular file")
+	} else {
+		add("manifest", "PASS", cfg.Managed.ManifestPath)
+	}
+	launcher := cfg.Managed.LauncherPath
+	if launcher == "" {
+		exe, _ := os.Executable()
+		launcher = filepath.Join(filepath.Dir(exe), "scripts", "launch-sandbox.py")
+	}
+	if st, err := os.Stat(launcher); err != nil || !st.Mode().IsRegular() {
+		add("launcher", "FAIL", "trusted launcher missing or not a regular file")
+	} else {
+		add("launcher", "PASS", launcher)
+	}
 	if cfg.Audit.Path == "" {
 		add("audit.path", "FAIL", "audit path required")
-	} else {
-		add("audit.path", "PASS", "metadata-only audit configured")
+	} else if dir := filepath.Dir(cfg.Audit.Path); dir != "" {
+		if err := os.MkdirAll(dir, 0700); err != nil {
+			add("audit.path", "FAIL", err.Error())
+		} else {
+			add("audit.path", "PASS", "metadata-only audit directory ready")
+		}
 	}
 	return out
+}
+
+// Preflight is the single gate used by every service-start verb. It never
+// relies on an earlier setup or doctor invocation as continuing authorisation.
+func Preflight(cfg *config.Config) error {
+	if cfg == nil {
+		return fmt.Errorf("preflight: config unavailable")
+	}
+	if _, err := config.Load(cfg.Managed.ConfigPath); err != nil {
+		return fmt.Errorf("preflight: canonical config unreadable: %w", err)
+	}
+	if configPathOf(cfg) != cfg.Managed.ConfigPath {
+		return fmt.Errorf("preflight: unit/profile config path differs from canonical config")
+	}
+	for _, c := range Doctor(cfg) {
+		if c.Status == "FAIL" {
+			return fmt.Errorf("preflight: %s: %s", c.Name, c.Detail)
+		}
+	}
+	return nil
 }
 
 // UnitText renders the operator-installed systemd user unit. The unit runs the
@@ -229,8 +308,8 @@ func configPathOf(cfg *config.Config) string {
 	if cfg == nil {
 		return ""
 	}
-	if cfg.Managed.RuntimeDir != "" {
-		return filepath.Join(cfg.Managed.RuntimeDir, "gateway.json")
+	if cfg.Managed.ConfigPath != "" {
+		return cfg.Managed.ConfigPath
 	}
 	return "/etc/mpm-gateway/gateway.json"
 }
@@ -267,7 +346,8 @@ func credential(cfg *config.Config) (string, error) {
 	ref := cfg.Tunnel.CredentialRef
 	switch {
 	case strings.HasPrefix(ref, "file:"):
-		b, err := os.ReadFile(strings.TrimPrefix(ref, "file:"))
+		p := strings.TrimPrefix(ref, "file:")
+		b, err := os.ReadFile(p)
 		if err != nil {
 			return "", fmt.Errorf("credential file: %w", err)
 		}
@@ -298,11 +378,12 @@ func WriteProfile(cfg *config.Config) (string, error) {
 	if cfg == nil || cfg.Tunnel.ID == "" {
 		return "", fmt.Errorf("profile: tunnel id required")
 	}
-	v, err := credential(cfg)
-	if err != nil {
+	if err := config.ValidateTunnelID(cfg.Tunnel.ID); err != nil {
 		return "", err
 	}
-	_ = v // value is passed only through the child environment
+	if _, err := credential(cfg); err != nil {
+		return "", err
+	}
 	dir := cfg.Managed.RuntimeDir
 	if dir == "" {
 		return "", fmt.Errorf("profile: runtime dir required")
@@ -315,8 +396,11 @@ func WriteProfile(cfg *config.Config) (string, error) {
 		p = filepath.Join(dir, "tunnel-profile.yaml")
 	}
 	exe, _ := os.Executable()
-	manifest := cfg.Managed.ManifestPath
-	sandboxCfg := configPathOf(cfg)
+	launcher := cfg.Managed.LauncherPath
+	mcpCommand := fmt.Sprintf("%s _tunnel-mcp --config %s --manifest %s", shellQuote(exe), shellQuote(configPathOf(cfg)), shellQuote(cfg.Managed.ManifestPath))
+	if launcher != "" {
+		mcpCommand += " --launcher " + shellQuote(launcher)
+	}
 	profile := fmt.Sprintf(`config_version: 1
 control_plane:
   tunnel_id: %s
@@ -333,18 +417,68 @@ process:
 mcp:
   commands:
     - channel: main
-      command: %s _tunnel-mcp --config %s --manifest %s
+      command: %s
   stdio_failure_policy: exit
 `, cfg.Tunnel.ID, cfg.Tunnel.HealthListen, cfg.Tunnel.HealthURLFile,
-		filepath.Join(dir, "tunnel-client.pid"), shellQuote(exe), shellQuote(sandboxCfg), shellQuote(manifest))
+		filepath.Join(dir, "tunnel-client.pid"), mcpCommand)
 	if err := os.WriteFile(p, []byte(profile), 0600); err != nil {
 		return "", err
 	}
 	return p, nil
 }
 
-// RunTunnel is the service entrypoint: the credential exists only in this
-// process environment and is passed to the official tunnel client.
+// safeEnv is the narrow environment passed to the official client, its stdio
+// child wrapper and the readiness smoke. Credentials and connectivity-affecting
+// operator variables are never inherited.
+func safeEnv(extra ...string) []string {
+	allow := map[string]bool{"PATH": true, "HOME": true, "TMPDIR": true, "LANG": true, "LC_ALL": true, "TZ": true}
+	env := []string{}
+	for _, kv := range os.Environ() {
+		if allow[strings.SplitN(kv, "=", 2)[0]] {
+			env = append(env, kv)
+		}
+	}
+	return append(env, extra...)
+}
+
+type redactWriter struct {
+	w       io.Writer
+	re      *regexp.Regexp
+	secrets []string
+}
+
+func (r *redactWriter) Write(p []byte) (int, error) {
+	s := string(p)
+	for _, secret := range r.secrets {
+		if secret != "" {
+			s = strings.ReplaceAll(s, secret, "[REDACTED]")
+		}
+	}
+	s = bearerPattern.ReplaceAllString(s, "[REDACTED]")
+	s = r.re.ReplaceAllString(s, "[REDACTED]")
+	if _, err := io.WriteString(r.w, s); err != nil {
+		return 0, err
+	}
+	return len(p), nil
+}
+
+func outputFilter(cfg *config.Config) *redactWriter {
+	secrets := []string{}
+	if cfg != nil {
+		if v, err := credential(cfg); err == nil {
+			secrets = append(secrets, v)
+		}
+	}
+	return &redactWriter{
+		w:       os.Stderr,
+		re:      credentialPattern,
+		secrets: secrets,
+	}
+}
+
+// RunTunnel is the foreground service body. The official client is intended
+// to remain running until explicitly stopped, cancelled or terminated by its
+// service lifecycle; startup readiness is bounded elsewhere, not here.
 func RunTunnel(cfg *config.Config) error {
 	p, err := WriteProfile(cfg)
 	if err != nil {
@@ -354,27 +488,43 @@ func RunTunnel(cfg *config.Config) error {
 	if err != nil {
 		return err
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), time.Duration(30)*time.Second)
-	defer cancel()
-	cmd := exec.CommandContext(ctx, cfg.Tunnel.ClientExecutable, "run", "--profile-file", p)
-	cmd.Env = append(os.Environ(), "CONTROL_PLANE_API_KEY="+v, "OPENAI_TUNNEL_API_KEY=")
-	cmd.Stdin, cmd.Stdout, cmd.Stderr = os.Stdin, os.Stdout, os.Stderr
-	return cmd.Run()
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	cmd := exec.Command(cfg.Tunnel.ClientExecutable, "run", "--profile-file", p)
+	cmd.Env = safeEnv("CONTROL_PLANE_API_KEY="+v, "OPENAI_TUNNEL_API_KEY=")
+	// A dedicated process group lets shutdown terminate descendants that
+	// inherited stdio; WaitDelay bounds a stalled io copy if one survives.
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	cmd.WaitDelay = 5 * time.Second
+	cmd.Stdin = os.Stdin
+	filter := outputFilter(cfg)
+	cmd.Stdout = filter
+	cmd.Stderr = filter
+	if err := cmd.Start(); err != nil {
+		return err
+	}
+	pgid := -cmd.Process.Pid
+	defer func() { _ = syscall.Kill(pgid, syscall.SIGKILL) }()
+	done := make(chan error, 1)
+	go func() { done <- cmd.Wait() }()
+	select {
+	case err := <-done:
+		return err
+	case <-ctx.Done():
+		_ = syscall.Kill(pgid, syscall.SIGTERM)
+		select {
+		case err := <-done:
+			return err
+		case <-time.After(5 * time.Second):
+			_ = syscall.Kill(pgid, syscall.SIGKILL)
+			return fmt.Errorf("tunnel: shutdown timed out")
+		}
+	}
 }
 
-// TunnelMCP is the child command given to tunnel-client. It removes all
-// credential variables before invoking the trusted launcher, so neither the
-// gateway nor the backend can inherit them.
+// TunnelMCP is the child command given to tunnel-client. It uses a narrow
+// environment allowlist before invoking the trusted launcher.
 func TunnelMCP(sandboxCfg, manifest, launcher string) error {
-	clean := []string{}
-	for _, kv := range os.Environ() {
-		k := strings.SplitN(kv, "=", 2)[0]
-		switch k {
-		case "CONTROL_PLANE_API_KEY", "OPENAI_TUNNEL_API_KEY", "OPENAI_ADMIN_KEY", "OPENAI_API_KEY":
-			continue
-		}
-		clean = append(clean, kv)
-	}
 	if launcher == "" {
 		exe, err := os.Executable()
 		if err != nil {
@@ -383,13 +533,37 @@ func TunnelMCP(sandboxCfg, manifest, launcher string) error {
 		launcher = filepath.Join(filepath.Dir(exe), "scripts", "launch-sandbox.py")
 	}
 	cmd := exec.Command("python3", launcher, "--manifest", manifest, "--config", sandboxCfg)
-	cmd.Env = clean
+	cmd.Env = safeEnv()
 	cmd.Stdin, cmd.Stdout, cmd.Stderr = os.Stdin, os.Stdout, os.Stderr
 	return cmd.Run()
 }
 
-// Smoke performs one end-to-end MCP retrieval through the launcher before
-// readiness is declared. It is synthetic-only in this assignment.
+// ReadinessRecord binds a successful retrieval smoke to the exact config and
+// service state that produced it.
+type ReadinessRecord struct {
+	ConfigPath string `json:"config_path"`
+	ConfigHash string `json:"config_sha256"`
+	Unit       string `json:"unit"`
+	Mode       string `json:"mode"`
+	Tools      int    `json:"tools"`
+	At         string `json:"at"`
+}
+
+func readinessPath(cfg *config.Config) string {
+	return filepath.Join(cfg.Managed.RuntimeDir, "readiness.json")
+}
+
+func configDigest(cfg *config.Config) string {
+	b, err := os.ReadFile(configPathOf(cfg))
+	if err != nil {
+		return ""
+	}
+	h := sha256.Sum256(b)
+	return hex.EncodeToString(h[:])
+}
+
+// Smoke performs one bounded end-to-end MCP retrieval through the launcher
+// with a scrubbed environment, before readiness is declared.
 func Smoke(cfg *config.Config) error {
 	if cfg == nil {
 		return fmt.Errorf("smoke: config unavailable")
@@ -403,8 +577,12 @@ func Smoke(cfg *config.Config) error {
 		exe, _ := os.Executable()
 		launcher = filepath.Join(filepath.Dir(exe), "scripts", "launch-sandbox.py")
 	}
-	argv := []string{"python3", launcher, "--manifest", manifest, "--config", configPathOf(cfg)}
-	c, err := client.NewStdioMCPClient(argv[0], []string{}, argv[1:]...)
+	// env -i discards the mcp-go client's inherited environment before the
+	// trusted launcher is spawned.
+	argv := []string{"env", "-i", "PATH=" + os.Getenv("PATH"), "HOME=" + os.Getenv("HOME"),
+		"TMPDIR=" + os.Getenv("TMPDIR"), "python3", launcher,
+		"--manifest", manifest, "--config", configPathOf(cfg)}
+	c, err := client.NewStdioMCPClient(argv[0], nil, argv[1:]...)
 	if err != nil {
 		return fmt.Errorf("smoke: spawn: %w", err)
 	}
@@ -419,17 +597,26 @@ func Smoke(cfg *config.Config) error {
 		return fmt.Errorf("smoke: initialize: %w", err)
 	}
 	tools, err := c.ListTools(ctx, mcp.ListToolsRequest{})
-	if err != nil || len(tools.Tools) == 0 {
-		return fmt.Errorf("smoke: tools/list failed: %v", err)
+	if err != nil {
+		return fmt.Errorf("smoke: tools/list: %w", err)
+	}
+	if len(tools.Tools) == 0 {
+		return fmt.Errorf("smoke: tools/list returned no operations")
 	}
 	res, err := c.CallTool(ctx, mcp.CallToolRequest{Params: mcp.CallToolParams{
-		Name: "omega_search_memories", Arguments: map[string]interface{}{"query": "smoke"},
+		Name: "mpm_search_memories", Arguments: map[string]interface{}{"query": "smoke"},
 	}})
 	if err != nil {
 		return fmt.Errorf("smoke: call: %w", err)
 	}
 	if res == nil || res.IsError {
 		return fmt.Errorf("smoke: retrieval did not succeed")
+	}
+	rec := ReadinessRecord{ConfigPath: configPathOf(cfg), ConfigHash: configDigest(cfg),
+		Unit: cfg.Managed.UnitName, Mode: cfg.Mode, Tools: len(tools.Tools), At: time.Now().UTC().Format(time.RFC3339)}
+	raw, _ := json.MarshalIndent(rec, "", "  ")
+	if err := os.WriteFile(readinessPath(cfg), append(raw, '\n'), 0600); err != nil {
+		return fmt.Errorf("smoke: readiness record: %w", err)
 	}
 	return nil
 }
@@ -452,83 +639,245 @@ func serviceCommand(cfg *config.Config, args ...string) (string, error) {
 	return strings.TrimSpace(string(out)), err
 }
 
-// Start enforces single instance and then starts the service.
-func Start(cfg *config.Config) error {
-	if cfg == nil {
-		return fmt.Errorf("start: config unavailable")
+func serviceMainPID(cfg *config.Config) int {
+	out, err := serviceCommand(cfg, "show", "-p", "MainPID", "--value")
+	if err != nil {
+		return 0
+	}
+	pid, err := strconv.Atoi(strings.TrimSpace(out))
+	if err != nil || pid <= 0 {
+		return 0
+	}
+	return pid
+}
+
+func withInstanceLock(cfg *config.Config, wait time.Duration, fn func() error) error {
+	if cfg == nil || cfg.Managed.RuntimeDir == "" {
+		return fmt.Errorf("service: runtime dir required")
 	}
 	if err := os.MkdirAll(cfg.Managed.RuntimeDir, 0700); err != nil {
 		return err
 	}
-	pidPath := filepath.Join(cfg.Managed.RuntimeDir, "gateway.pid")
-	if b, err := os.ReadFile(pidPath); err == nil {
-		var pid int
-		if _, err := fmt.Sscanf(string(b), "%d", &pid); err == nil && pid > 0 {
-			if p, err := os.FindProcess(pid); err == nil && p.Signal(syscall.Signal(0)) == nil {
-				return fmt.Errorf("start: already running (pid %d)", pid)
-			}
+	f, err := os.OpenFile(filepath.Join(cfg.Managed.RuntimeDir, "gateway.lock"), os.O_CREATE|os.O_RDWR, 0600)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	deadline := time.Now().Add(wait)
+	for {
+		err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB)
+		if err == nil {
+			break
 		}
+		if wait <= 0 || time.Now().After(deadline) {
+			return fmt.Errorf("service: another gateway management operation is in progress")
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	defer func() { _ = syscall.Flock(int(f.Fd()), syscall.LOCK_UN) }()
+	return fn()
+}
+
+func serviceWait(cfg *config.Config) time.Duration {
+	if cfg != nil && cfg.Managed.ServiceSec > 0 {
+		return time.Duration(cfg.Managed.ServiceSec) * time.Second
+	}
+	return 30 * time.Second
+}
+
+func killDescendants(pid int) {
+	if pid <= 0 {
+		return
+	}
+	entries, err := os.ReadDir("/proc")
+	if err != nil {
+		return
+	}
+	children := []int{}
+	for _, e := range entries {
+		if !e.IsDir() {
+			continue
+		}
+		n, err := strconv.Atoi(e.Name())
+		if err != nil || n == pid {
+			continue
+		}
+		b, err := os.ReadFile(fmt.Sprintf("/proc/%d/stat", n))
+		if err != nil {
+			continue
+		}
+		s := string(b)
+		i := strings.LastIndex(s, ")")
+		if i < 0 || i+2 >= len(s) {
+			continue
+		}
+		f := strings.Fields(s[i+2:])
+		if len(f) >= 2 && f[1] == strconv.Itoa(pid) {
+			children = append(children, n)
+		}
+	}
+	for _, child := range children {
+		killDescendants(child)
+		if p, err := os.FindProcess(child); err == nil {
+			_ = p.Signal(syscall.SIGTERM)
+		}
+	}
+}
+
+func startLocked(cfg *config.Config, announce bool) error {
+	if err := Preflight(cfg); err != nil {
+		return err
+	}
+	active, err := serviceCommand(cfg, "is-active")
+	if err == nil && strings.TrimSpace(active) == "active" {
+		return fmt.Errorf("start: service already active")
+	}
+	if _, err := WriteProfile(cfg); err != nil {
+		return err
 	}
 	if err := WriteUnit(cfg); err != nil {
 		return err
 	}
-	out, err := serviceCommand(cfg, "start")
-	if err != nil {
+	if out, err := serviceCommand(cfg, "start"); err != nil {
 		return fmt.Errorf("start: %v: %s", err, out)
 	}
 	if err := Smoke(cfg); err != nil {
 		_, _ = serviceCommand(cfg, "stop")
+		_ = os.Remove(readinessPath(cfg))
 		return fmt.Errorf("start: readiness smoke failed: %w", err)
 	}
-	return os.WriteFile(pidPath, []byte(strconvItoa(os.Getpid())), 0600)
-}
-
-// Stop stops the service and removes runtime files.
-func Stop(cfg *config.Config) error {
-	out, err := serviceCommand(cfg, "stop")
-	if err != nil {
-		return fmt.Errorf("stop: %v: %s", err, out)
-	}
-	if cfg != nil {
-		for _, name := range []string{"gateway.pid", "health-url", "tunnel-client.pid"} {
-			_ = os.Remove(filepath.Join(cfg.Managed.RuntimeDir, name))
+	if pid := serviceMainPID(cfg); pid > 0 {
+		if err := os.WriteFile(filepath.Join(cfg.Managed.RuntimeDir, "gateway.pid"), []byte(strconv.Itoa(pid)), 0600); err != nil {
+			return fmt.Errorf("start: service pid: %w", err)
 		}
+	}
+	if announce {
+		return nil
 	}
 	return nil
 }
 
-// Restart performs a stop/start gap (no overlapping stdio instances).
-func Restart(cfg *config.Config) error {
-	if err := Stop(cfg); err != nil {
-		return err
-	}
-	return Start(cfg)
+// Start enforces a single instance and validates every requirement before any
+// service side effect.
+func Start(cfg *config.Config) error {
+	return withInstanceLock(cfg, 0, func() error { return startLocked(cfg, false) })
 }
 
-// Status aggregates unit state, health observations and identity. Unknown
-// values are null, never zero.
+func stopLocked(cfg *config.Config) error {
+	pid := serviceMainPID(cfg)
+	if pid <= 0 {
+		if b, err := os.ReadFile(filepath.Join(cfg.Managed.RuntimeDir, "gateway.pid")); err == nil {
+			pid, _ = strconv.Atoi(strings.TrimSpace(string(b)))
+		}
+	}
+	if out, err := serviceCommand(cfg, "stop"); err != nil {
+		return fmt.Errorf("stop: %v: %s", err, out)
+	}
+	killDescendants(pid)
+	for _, name := range []string{"gateway.pid", "health-url", "tunnel-client.pid", "tunnel-profile.yaml", "readiness.json"} {
+		_ = os.Remove(filepath.Join(cfg.Managed.RuntimeDir, name))
+	}
+	return nil
+}
+
+// Stop stops the service, terminates descendants and removes runtime files.
+func Stop(cfg *config.Config) error {
+	return withInstanceLock(cfg, serviceWait(cfg), func() error { return stopLocked(cfg) })
+}
+
+// Restart performs a stop/start gap under one instance lock.
+func Restart(cfg *config.Config) error {
+	return withInstanceLock(cfg, serviceWait(cfg), func() error {
+		if err := stopLocked(cfg); err != nil {
+			return err
+		}
+		return startLocked(cfg, false)
+	})
+}
+
+func readinessValid(cfg *config.Config) bool {
+	b, err := os.ReadFile(readinessPath(cfg))
+	if err != nil {
+		return false
+	}
+	var rec ReadinessRecord
+	if json.Unmarshal(b, &rec) != nil {
+		return false
+	}
+	if rec.ConfigPath != configPathOf(cfg) || rec.ConfigHash != configDigest(cfg) ||
+		rec.Unit != cfg.Managed.UnitName || rec.Mode != cfg.Mode || rec.Tools == 0 {
+		return false
+	}
+	t, err := time.Parse(time.RFC3339, rec.At)
+	return err == nil && time.Since(t) < 24*time.Hour
+}
+
+func tunnelObserved(cfg *config.Config) (bool, string) {
+	raw, err := os.ReadFile(cfg.Tunnel.HealthURLFile)
+	if err != nil {
+		return false, "no health observation"
+	}
+	st, err := os.Stat(cfg.Tunnel.HealthURLFile)
+	if err != nil || time.Since(st.ModTime()) > 60*time.Second {
+		return false, "stale health observation"
+	}
+	u, err := url.Parse(strings.TrimSpace(string(raw)))
+	if err != nil || u.Scheme != "http" || !isLoopback(u.Hostname()) {
+		return false, "invalid health endpoint"
+	}
+	u.RawQuery = ""
+	u.Path = "/health"
+	client := &http.Client{Timeout: 3 * time.Second}
+	resp, err := client.Get(u.String())
+	if err != nil {
+		return false, "health endpoint unreachable"
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return false, "health endpoint refused"
+	}
+	var body map[string]interface{}
+	if json.NewDecoder(resp.Body).Decode(&body) != nil {
+		return false, "health response unreadable"
+	}
+	if ready, ok := body["ready"].(bool); ok && !ready {
+		return false, "health reports not ready"
+	}
+	return true, "observed"
+}
+
+func isLoopback(host string) bool {
+	return host == "localhost" || host == "127.0.0.1" || host == "::1"
+}
+
+// Status aggregates three distinct states: process running, MCP retrieval
+// readiness and observed remote tunnel connectivity. Unknown values are null.
 func Status(cfg *config.Config) (map[string]interface{}, error) {
 	if cfg == nil {
 		return nil, fmt.Errorf("status: config unavailable")
 	}
 	active, err := serviceCommand(cfg, "is-active")
 	res := map[string]interface{}{
-		"unit":                cfg.Managed.UnitName,
-		"mode":                cfg.Mode,
-		"identity":            cfg.Identity,
-		"unit_active":         nil,
-		"tunnel_connected":    nil,
-		"mcp_ready":           nil,
+		"unit": cfg.Managed.UnitName, "mode": cfg.Mode, "identity": cfg.Identity,
+		"unit_active": nil, "process_pid": nil, "mcp_ready": nil,
+		"tunnel_connected": nil, "health_observation": "unverified",
 		"last_audit_category": nil,
 	}
-	if err == nil && active != "" {
-		res["unit_active"] = active
+	if strings.TrimSpace(active) != "" {
+		// systemctl is-active exits 3 for "inactive" and 4 for "unknown";
+		// the printed state is authoritative even with a nonzero status.
+		res["unit_active"] = strings.TrimSpace(active)
+	} else {
+		res["health_observation"] = "service state unavailable"
 	}
-	if cfg.Tunnel.HealthURLFile != "" {
-		if b, err := os.ReadFile(cfg.Tunnel.HealthURLFile); err == nil {
-			res["health_url_file"] = strings.TrimSpace(string(b))
-			res["tunnel_connected"] = true
-		}
+	if pid := serviceMainPID(cfg); pid > 0 {
+		res["process_pid"] = pid
+	}
+	if err == nil && strings.TrimSpace(active) == "active" {
+		res["mcp_ready"] = readinessValid(cfg)
+		connected, observation := tunnelObserved(cfg)
+		res["tunnel_connected"] = connected
+		res["health_observation"] = observation
 	}
 	if f, err := os.Open(cfg.Audit.Path); err == nil {
 		defer f.Close()
@@ -551,7 +900,10 @@ func Status(cfg *config.Config) (map[string]interface{}, error) {
 	return res, nil
 }
 
-var credentialPattern = regexp.MustCompile(`(?i)(sk-[A-Za-z0-9_-]{8,}|CONTROL_PLANE_API_KEY=[^ ]+|OPENAI_TUNNEL_API_KEY=[^ ]+|OPENAI_ADMIN_KEY=[^ ]+)`)
+var (
+	credentialPattern = regexp.MustCompile(`(?i)(sk-[A-Za-z0-9_-]{8,}|[A-Za-z_][A-Za-z0-9_]*[=:][ \t]*[^\s]+)`)
+	bearerPattern     = regexp.MustCompile(`(?i)Bearer\s+[A-Za-z0-9._-]{6,}`)
+)
 
 // Logs prints a bounded, sanitised journal tail.
 func Logs(cfg *config.Config, limit int, follow bool) error {
@@ -566,17 +918,29 @@ func Logs(cfg *config.Config, limit int, follow bool) error {
 		args = append(args, "-f")
 	}
 	cmd := exec.Command("journalctl", args...)
+	cmd.Stderr = outputFilter(cfg)
 	out, err := cmd.Output()
 	if err != nil {
 		return fmt.Errorf("logs: %w", err)
 	}
+	filter := outputFilter(cfg)
 	for _, line := range strings.Split(string(out), "\n") {
 		if line == "" {
 			continue
 		}
-		fmt.Println(credentialPattern.ReplaceAllString(line, "[REDACTED]"))
+		fmt.Println(filter.redact(line))
 	}
 	return nil
+}
+
+func (r *redactWriter) redact(s string) string {
+	for _, secret := range r.secrets {
+		if secret != "" {
+			s = strings.ReplaceAll(s, secret, "[REDACTED]")
+		}
+	}
+	s = bearerPattern.ReplaceAllString(s, "[REDACTED]")
+	return r.re.ReplaceAllString(s, "[REDACTED]")
 }
 
 // DigestHex is used by setup checks to record approved binary digests.
@@ -587,26 +951,4 @@ func DigestHex(path string) (string, error) {
 	}
 	h := sha256.Sum256(b)
 	return hex.EncodeToString(h[:]), nil
-}
-
-func strconvItoa(i int) string {
-	if i == 0 {
-		return "0"
-	}
-	neg := i < 0
-	if neg {
-		i = -i
-	}
-	var b [24]byte
-	pos := len(b)
-	for i > 0 {
-		pos--
-		b[pos] = byte('0' + i%10)
-		i /= 10
-	}
-	if neg {
-		pos--
-		b[pos] = '-'
-	}
-	return string(b[pos:])
 }

@@ -114,6 +114,22 @@ func TestRefusals(t *testing.T) {
 	}
 }
 
+func TestResolvePointerValidatesRecordID(t *testing.T) {
+	cfg := testConfig()
+	good := []string{"mpm://memory/abc123", "mpm://work/0123456789abcdef"}
+	for _, uri := range good {
+		if _, err := ValidateAndTranslate("omega_resolve_pointer", map[string]interface{}{"uri": uri}, cfg); err != nil {
+			t.Errorf("valid pointer %q refused: %v", uri, err)
+		}
+	}
+	bad := []string{"mpm://memory/../secret", "mpm://memory/abc/def", "mpm://decision/abc123", "mpm://memory/", "https://example.com/x"}
+	for _, uri := range bad {
+		if _, err := ValidateAndTranslate("omega_resolve_pointer", map[string]interface{}{"uri": uri}, cfg); err == nil {
+			t.Errorf("invalid pointer %q accepted", uri)
+		}
+	}
+}
+
 func TestDefaultLimit(t *testing.T) {
 	cfg := testConfig()
 	call, err := ValidateAndTranslate("mpm_search_lessons", map[string]interface{}{"query": "x"}, cfg)

@@ -19,8 +19,12 @@ func liveBase(t *testing.T) Config {
 	c.Audit.Path = filepath.Join(auditRoot, "gateway.log")
 	c.Audit.Root = auditRoot
 	c.Identity = Identity{AgentID: "omega", ProjectID: "cpj-f2fe1ca0fc4475d6", Address: "omega"}
-	c.Tunnel = Tunnel{ID: "tunnel_test", ClientExecutable: "/bin/true", ClientSHA256: "abc", CredentialRef: "file:/run/key"}
-	c.Managed = Managed{UnitName: "mpm-gateway.service", RuntimeDir: filepath.Join(root, "run"), LogPath: filepath.Join(root, "gateway.log")}
+	c.Tunnel = Tunnel{ID: "tunnel_0123456789abcdef0123456789abcdef", ClientExecutable: "/bin/true", ClientSHA256: "abc", CredentialRef: "file:/run/key"}
+	configPath := filepath.Join(root, "gateway.json")
+	if err := os.WriteFile(configPath, []byte("{}\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	c.Managed = Managed{UnitName: "mpm-gateway.service", RuntimeDir: filepath.Join(root, "run"), LogPath: filepath.Join(root, "gateway.log"), ConfigPath: configPath}
 	return c
 }
 
