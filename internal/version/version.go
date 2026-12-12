@@ -12,7 +12,9 @@ var (
 // BackendPinnedSHA256 is the pinned mpm-mcp backend digest this gateway
 // release was verified against. Updated per release by the build script
 // after doctor --verify-backend passes.
-const BackendPinnedSHA256 = "9f16bfc9b6fb9c2a873f7ee652494a7bec8c8eb4b4b7b58dc8ee17da1216cc08"
+const BackendPinnedSHA256 = "7305012058aeaaeb891944b1060fd4aa725f1792b2c583475ce9857c74179eb6"
 
-// BackendPinnedVersion is the human-readable backend version string.
-const BackendPinnedVersion = "0.1.0-dev+gfab4d63f.t1796722349"
+// BackendPinnedVersion is the human-readable backend version string. RCN-003B1-I
+// re-pinned to an mpm-mcp built from approved MPM head 4fb716b after joint
+// integration found that the older 9f16bfc9 backend lost reference FTS hits.
+const BackendPinnedVersion = "0.1.0-dev+4fb716b15f00"

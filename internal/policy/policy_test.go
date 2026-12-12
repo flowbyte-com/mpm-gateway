@@ -15,9 +15,22 @@ func testConfig() *config.Config {
 	}}
 }
 
-func TestOpsExactlyFive(t *testing.T) {
-	if len(Ops) != 5 {
-		t.Fatalf("public surface must be exactly 5 ops, got %d", len(Ops))
+func TestOpsExactlyApprovedReadSurface(t *testing.T) {
+	want := []string{
+		"mpm_search_memories", "mpm_get_memory", "mpm_search_decisions",
+		"mpm_get_decision", "mpm_search_lessons", "omega_get_context",
+		"omega_list_theories", "omega_get_theory", "omega_list_evidence",
+		"omega_search_references", "omega_get_reference", "omega_list_work",
+		"omega_get_work", "omega_assignment_inbox", "omega_assignment_show",
+		"omega_handoff_list", "omega_handoff_read", "omega_resolve_pointer",
+	}
+	if len(Ops) != len(want) {
+		t.Fatalf("public surface must be exactly %d ops, got %d", len(want), len(Ops))
+	}
+	for i, o := range Ops {
+		if o.Name != want[i] {
+			t.Errorf("op %d: got %q, want %q", i, o.Name, want[i])
+		}
 	}
 }
 
@@ -98,6 +111,22 @@ func TestRefusals(t *testing.T) {
 	// Oversized query must fail at the length gate itself.
 	if err := CheckQueryLength(map[string]interface{}{"query": strings.Repeat("x", 301)}, cfg.Limits.MaxQueryChars); err == nil {
 		t.Error("oversized query: expected length-gate refusal")
+	}
+}
+
+func TestResolvePointerValidatesRecordID(t *testing.T) {
+	cfg := testConfig()
+	good := []string{"mpm://memory/abc123", "mpm://work/0123456789abcdef"}
+	for _, uri := range good {
+		if _, err := ValidateAndTranslate("omega_resolve_pointer", map[string]interface{}{"uri": uri}, cfg); err != nil {
+			t.Errorf("valid pointer %q refused: %v", uri, err)
+		}
+	}
+	bad := []string{"mpm://memory/../secret", "mpm://memory/abc/def", "mpm://decision/abc123", "mpm://memory/", "https://example.com/x"}
+	for _, uri := range bad {
+		if _, err := ValidateAndTranslate("omega_resolve_pointer", map[string]interface{}{"uri": uri}, cfg); err == nil {
+			t.Errorf("invalid pointer %q accepted", uri)
+		}
 	}
 }
 

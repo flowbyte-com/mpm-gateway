@@ -40,40 +40,23 @@ func strictSchema(props map[string]interface{}, required []string) json.RawMessa
 	return raw
 }
 
-func strProp(desc string) map[string]interface{} {
-	return map[string]interface{}{"type": "string", "description": desc}
-}
-
-// ToolDefs advertises the five operations with strict schemas.
+// ToolDefs advertises the approved operations with strict schemas.
 func ToolDefs() []mcp.Tool {
-	queryProp := strProp("Free-text query (1..N chars, bound by server limits).")
-	limitProp := map[string]interface{}{"type": "integer", "minimum": 1, "description": "Max results (server clamps to its configured maximum)."}
-	idProp := strProp("Exact record ID ([A-Za-z0-9_-]{1,128}).")
 	// Annotations are descriptive metadata for the client, not a security
-	// boundary and not a claim that the pilot database is physically immutable.
+	// boundary and not a claim that the corpus is physically immutable.
 	ro, no, yes := true, false, true
 	ann := mcp.ToolAnnotation{
-		Title:        "Pilot knowledge retrieval (logical read scope)",
+		Title:        "Institutional knowledge retrieval (logical read scope)",
 		ReadOnlyHint: &ro, DestructiveHint: &no,
 		IdempotentHint: &yes, OpenWorldHint: &no,
 	}
-	tool := func(name, desc string, props map[string]interface{}, required []string) mcp.Tool {
-		t := mcp.NewToolWithRawSchema(name, desc, strictSchema(props, required))
+	tools := make([]mcp.Tool, 0, len(policy.Ops))
+	for _, op := range policy.Ops {
+		t := mcp.NewToolWithRawSchema(op.Name, op.Description, strictSchema(op.Props, op.Required))
 		t.Annotations = ann
-		return t
+		tools = append(tools, t)
 	}
-	return []mcp.Tool{
-		tool("mpm_search_memories", "Search pilot memories (logical read, bounded summaries).",
-			map[string]interface{}{"query": queryProp, "limit": limitProp}, []string{"query"}),
-		tool("mpm_get_memory", "Retrieve one pilot memory by exact ID (logical read summary).",
-			map[string]interface{}{"id": idProp}, []string{"id"}),
-		tool("mpm_search_decisions", "Search pilot decisions (logical read, bounded).",
-			map[string]interface{}{"query": queryProp, "limit": limitProp}, []string{"query"}),
-		tool("mpm_get_decision", "Retrieve one pilot decision by exact ID (logical read).",
-			map[string]interface{}{"id": idProp}, []string{"id"}),
-		tool("mpm_search_lessons", "Search pilot lessons (logical read, bounded summaries).",
-			map[string]interface{}{"query": queryProp, "limit": limitProp}, []string{"query"}),
-	}
+	return tools
 }
 
 // Server wires policy, backend, audit, and limits into an MCP server.
@@ -113,7 +96,16 @@ func New(cfg *config.Config, be *backend.Backend, log *audit.Logger, bearer stri
 	ms := server.NewMCPServer("mpm-gateway", "0.1.0",
 		server.WithToolCapabilities(true),
 	)
+	allowed := map[string]bool{}
+	if cfg != nil && len(cfg.Operations) > 0 {
+		for _, name := range cfg.Operations {
+			allowed[name] = true
+		}
+	}
 	for _, t := range ToolDefs() {
+		if len(allowed) > 0 && !allowed[t.Name] {
+			continue
+		}
 		tool := t
 		ms.AddTool(tool, s.handle(tool.Name))
 	}

@@ -10,7 +10,6 @@ import (
 	"fmt"
 	"io"
 	"os"
-	"strings"
 )
 
 // Errors returned by the filter are mapped to stable JSON-RPC codes.
@@ -20,35 +19,63 @@ const (
 	codeStrict    = -32602
 )
 
+// readBoundedLine accumulates at most one byte beyond maxFrameBytes for a
+// single newline-delimited frame and discards the remainder of an oversized
+// frame without unbounded allocation. It returns the frame (without newline),
+// an oversize flag and any terminal read error.
+func readBoundedLine(in *bufio.Reader, maxFrameBytes int) ([]byte, bool, error) {
+	line := make([]byte, 0, 4096)
+	oversized := false
+	for {
+		chunk, err := in.ReadSlice('\n')
+		if len(line)+len(chunk) > maxFrameBytes+1 {
+			oversized = true
+		} else {
+			line = append(line, chunk...)
+		}
+		if err == bufio.ErrBufferFull {
+			continue
+		}
+		if err != nil {
+			return line, oversized, err
+		}
+		break
+	}
+	if n := len(line); n > 0 && line[n-1] == '\n' {
+		line = line[:n-1]
+	}
+	if len(line) > maxFrameBytes {
+		oversized = true
+	}
+	return line, oversized, nil
+}
+
 // Filter reads bounded lines from in, validates each JSON frame, and writes
 // acceptable frames to the returned reader. Invalid frames produce a
-// JSON-RPC error to out (normally stdout) and are never forwarded.
+// JSON-RPC error to out (normally stdout) and are never forwarded. An
+// oversized frame is refused and discarded, but the channel stays usable:
+// subsequent frames are still processed.
 func Filter(in io.Reader, out io.Writer, maxFrameBytes int) io.Reader {
 	pr, pw := io.Pipe()
 	go func() {
 		defer pw.Close()
-		sc := bufio.NewScanner(in)
-		sc.Buffer(make([]byte, 4096), maxFrameBytes)
-		for sc.Scan() {
-			line := sc.Bytes()
-			if len(line) > maxFrameBytes {
-				writeError(out, nil, codeOversize, "frame too large")
-				continue
+		br := bufio.NewReaderSize(in, 4096)
+		for {
+			line, oversized, err := readBoundedLine(br, maxFrameBytes)
+			if oversized {
+				writeError(out, frameID(line), codeOversize, "frame too large")
+			} else if len(line) > 0 {
+				if e := strictFrame(line); e != nil {
+					writeError(out, frameID(line), codeStrict, e.Error())
+				} else if _, werr := pw.Write(append(bytes.Clone(line), '\n')); werr != nil {
+					return
+				}
 			}
-			if err := strictFrame(line); err != nil {
-				id := frameID(line)
-				writeError(out, id, codeStrict, err.Error())
-				continue
-			}
-			if _, err := pw.Write(append(bytes.Clone(line), '\n')); err != nil {
+			if err != nil {
+				if err != io.EOF {
+					writeError(out, nil, codeMalformed, "input read failure")
+				}
 				return
-			}
-		}
-		if err := sc.Err(); err != nil {
-			if strings.Contains(err.Error(), "too long") {
-				writeError(out, nil, codeOversize, "frame too large")
-			} else {
-				writeError(out, nil, codeMalformed, "input read failure")
 			}
 		}
 	}()
@@ -60,7 +87,6 @@ func Filter(in io.Reader, out io.Writer, maxFrameBytes int) io.Reader {
 func strictFrame(line []byte) error {
 	dec := json.NewDecoder(bytes.NewReader(line))
 	dec.UseNumber()
-	depthArgs := 0
 	var walk func(inArguments bool) error
 	walk = func(inArguments bool) error {
 		tok, err := dec.Token()
@@ -115,7 +141,6 @@ func strictFrame(line []byte) error {
 	if dec.More() {
 		return fmt.Errorf("multiple JSON values in one frame")
 	}
-	_ = depthArgs
 	return nil
 }
 

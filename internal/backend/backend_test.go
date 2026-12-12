@@ -44,6 +44,7 @@ func portableConfig(t *testing.T) *config.Config {
 		t.Fatal(err)
 	}
 	return &config.Config{
+		Mode: config.ModeSyntheticPilot,
 		Backend: config.Backend{
 			Binary: bin, SHA256: sum, Workspace: ws,
 			DBPath: filepath.Join(ws, "src", "db", "mpm.db"), PilotRoot: ws,

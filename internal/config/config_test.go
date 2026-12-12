@@ -10,6 +10,7 @@ import (
 func base(t *testing.T) Config {
 	t.Helper()
 	return Config{
+		Mode: ModeSyntheticPilot,
 		Backend: Backend{
 			Binary: "/bin/true", SHA256: "x",
 			Workspace: "/tmp/gw-pilot", DBPath: "/tmp/gw-pilot/db",

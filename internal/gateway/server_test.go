@@ -20,6 +20,7 @@ import (
 	"github.com/flowbyte-com/mpm-gateway/internal/audit"
 	"github.com/flowbyte-com/mpm-gateway/internal/backend"
 	"github.com/flowbyte-com/mpm-gateway/internal/config"
+	"github.com/flowbyte-com/mpm-gateway/internal/policy"
 	"github.com/flowbyte-com/mpm-gateway/internal/testhelp"
 )
 
@@ -136,10 +137,9 @@ func TestListToolsExactlyFive(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ListTools: %v", err)
 	}
-	want := map[string]bool{
-		"mpm_search_memories": false, "mpm_get_memory": false,
-		"mpm_search_decisions": false, "mpm_get_decision": false,
-		"mpm_search_lessons": false,
+	want := map[string]bool{}
+	for _, op := range policy.Ops {
+		want[op.Name] = false
 	}
 	for _, tl := range res.Tools {
 		if _, ok := want[tl.Name]; !ok {
