@@ -151,6 +151,35 @@ func TestProfileUsesReferenceNotLiteral(t *testing.T) {
 	}
 }
 
+func TestProfileCommandIsYAMLQuotedScalar(t *testing.T) {
+	o := setupOptions(t)
+	if err := os.WriteFile(strings.TrimPrefix(o.CredentialRef, "file:"), []byte("key"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := Setup(o); err != nil {
+		t.Fatal(err)
+	}
+	raw, _ := os.ReadFile(o.ConfigPath)
+	var cfg config.Config
+	_ = json.Unmarshal(raw, &cfg)
+	cfg.Tunnel.ProfilePath = filepath.Join(o.RuntimeDir, "profile.yaml")
+	p, err := WriteProfile(&cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	prof, _ := os.ReadFile(p)
+	for _, line := range strings.Split(string(prof), "\n") {
+		if strings.HasPrefix(strings.TrimSpace(line), "command:") {
+			value := strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(line), "command:"))
+			if !strings.HasPrefix(value, "\"") || !strings.HasSuffix(value, "\"") {
+				t.Fatalf("profile command is not a single YAML quoted scalar: %q", value)
+			}
+			return
+		}
+	}
+	t.Fatal("profile has no command scalar")
+}
+
 func TestTunnelMCPScrubsCredentials(t *testing.T) {
 	dir := t.TempDir()
 	out := filepath.Join(dir, "env.txt")
