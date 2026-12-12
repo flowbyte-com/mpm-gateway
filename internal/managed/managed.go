@@ -417,7 +417,7 @@ process:
 mcp:
   commands:
     - channel: main
-      command: %s
+      command: %q
   stdio_failure_policy: exit
 `, cfg.Tunnel.ID, cfg.Tunnel.HealthListen, cfg.Tunnel.HealthURLFile,
 		filepath.Join(dir, "tunnel-client.pid"), mcpCommand)
