@@ -151,6 +151,59 @@ func TestProfileUsesReferenceNotLiteral(t *testing.T) {
 	}
 }
 
+func TestProfileCommandIsYAMLQuotedScalar(t *testing.T) {
+	o := setupOptions(t)
+	// Space-containing paths force the official client to parse one complete
+	// quoted scalar rather than treating trailing tokens as plain YAML.
+	o.RuntimeDir = filepath.Join(t.TempDir(), "runtime with spaces")
+	o.ConfigPath = filepath.Join(o.RuntimeDir, "gateway config.json")
+	o.ManifestPath = filepath.Join(o.RuntimeDir, "launch manifest.json")
+	o.LauncherPath = filepath.Join(o.RuntimeDir, "launch sandbox.py")
+	if err := os.MkdirAll(o.RuntimeDir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(strings.TrimPrefix(o.CredentialRef, "file:"), []byte("key"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := Setup(o); err != nil {
+		t.Fatal(err)
+	}
+	raw, _ := os.ReadFile(o.ConfigPath)
+	var cfg config.Config
+	if err := json.Unmarshal(raw, &cfg); err != nil {
+		t.Fatal(err)
+	}
+	cfg.Tunnel.ProfilePath = filepath.Join(o.RuntimeDir, "profile yaml.yaml")
+	p, err := WriteProfile(&cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	prof, _ := os.ReadFile(p)
+	exe, _ := os.Executable()
+	wantParts := []string{exe, "_tunnel-mcp", "--config", o.ConfigPath, "--manifest", o.ManifestPath, "--launcher", o.LauncherPath}
+	found := false
+	for _, line := range strings.Split(string(prof), "\n") {
+		if !strings.HasPrefix(strings.TrimSpace(line), "command:") {
+			continue
+		}
+		found = true
+		value := strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(line), "command:"))
+		decoded, err := strconv.Unquote(value)
+		if err != nil {
+			t.Fatalf("command scalar is not a valid quoted YAML/Go scalar: %q", value)
+		}
+		for _, part := range wantParts {
+			if !strings.Contains(decoded, part) {
+				t.Fatalf("decoded command lost %q: %q", part, decoded)
+			}
+		}
+		return
+	}
+	if !found {
+		t.Fatal("profile has no command scalar")
+	}
+}
+
 func TestTunnelMCPScrubsCredentials(t *testing.T) {
 	dir := t.TempDir()
 	out := filepath.Join(dir, "env.txt")
