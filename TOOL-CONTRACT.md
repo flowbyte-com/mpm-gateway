@@ -115,10 +115,12 @@ completion · missing or failed audit write.
   errors; a respawn serves only the **next** caller-driven request and never
   replays a killed call. `[ACCEPTED]`
 - Audit is metadata-only: request ID, transport label, operation, backend
-  tool/action, outcome, timing, byte counts, allowlisted error category,
-  fixed Omega attribution. No credentials, queries, message bodies, skill
+  tool/action, outcome, timing, byte counts and an allowlisted error category.
+  The audit row has **no caller identity field**; Omega's identity is fixed in
+  trusted launch configuration and the gateway refuses caller-supplied
+  attribution parameters. No credentials, queries, message bodies, skill
   contents, retrieved knowledge, raw errors or claimed individual callers.
-  `[ACCEPTED]`
+  `[PRECISION — RCN-003B1-I]`
 - "Reads" are logical, not physically read-only: incidental retrieval
   telemetry, access metadata and gateway audit are written by design,
   disclosed and excluded from knowledge-preservation digests. `[ACCEPTED]`

@@ -115,6 +115,14 @@ request. [IMPLEMENTED — RCN-003B1-O]
 
 ## Backend identity, discovery and invariants
 
+RCN-003B1-I re-pinned the approved backend to an `mpm-mcp` built from MPM head
+`4fb716b15f003af927a0054f81441e3a2de28f99` (sha256
+`7305012058aeaaeb891944b1060fd4aa725f1792b2c583475ce9857c74179eb6`). The
+previous `9f16bfc9…` backend lost reference FTS hits for records present in the
+synthetic institutional store; the re-pinned backend was verified to return the
+authoritative reference record. Operator-supplied configs must use the new
+digest; `setup` and `doctor` fail closed on mismatch.
+
 - Convenient discovery finds the installed `mpm-mcp` in the installed
   release, but the result is an **overrideable candidate, never an
   authority**. The resolved absolute path and SHA-256 are recorded and
